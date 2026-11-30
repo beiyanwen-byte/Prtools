@@ -612,6 +612,38 @@ class GitHubAPI:
                 return jobs
             page = next_page
 
+    def workflow_run_approvals(self, repository, run_id):
+        """Read run-level environment review history without executing a review."""
+        owner, name = _repo_parts(repository)
+        if type(run_id) is not int or run_id <= 0:
+            raise APIError("invalid_request", "Select a valid workflow run.")
+        path = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/actions/runs/{run_id}/approvals"
+        payload, _headers = self._get(path)
+        if not isinstance(payload, list):
+            raise APIError("github_invalid_response", "GitHub did not return environment review history.", 502)
+        records = []
+        truncated = len(payload) > 200
+        for review in payload[:200]:
+            if not isinstance(review, dict) or review.get("state") not in ("approved", "rejected", "pending"):
+                raise APIError("github_invalid_response", "GitHub returned an invalid environment review.", 502)
+            user = review.get("user")
+            login = user.get("login") if isinstance(user, dict) else None
+            environments = review.get("environments")
+            if (not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,39}", login)
+                    or not isinstance(environments, list)):
+                raise APIError("github_invalid_response", "GitHub returned an invalid environment review.", 502)
+            if len(environments) > 50:
+                truncated = True
+            for environment in environments[:50]:
+                value = environment.get("name") if isinstance(environment, dict) else None
+                if not isinstance(value, str) or not value.strip() or len(value) > 300:
+                    raise APIError("github_invalid_response", "GitHub returned an invalid environment review.", 502)
+                if len(records) >= 500:
+                    truncated = True
+                    break
+                records.append({"environment": redact_text(value, 300), "state": review["state"], "user": login})
+        return {"records": records, "truncated": truncated}
+
     def branch_tip(self, repository, branch):
         owner, name = _repo_parts(repository)
         if not _branch_valid(branch):

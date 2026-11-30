@@ -69,6 +69,23 @@ class DesktopClientTests(unittest.TestCase):
             client.connect_repository(original)
         request = json.loads(process.stdin.getvalue())
         self.assertEqual("/home/example/workspace", request["path"])
+        process.stdin = io.StringIO()
+        process.stdout = io.StringIO('{"ok":true,"data":null}\n')
+        with patch.object(client, "_start", side_effect=start):
+            client.connect_saved_repository(original, expected_repository="owner/repo")
+        request = json.loads(process.stdin.getvalue())
+        self.assertEqual("/home/example/workspace", request["path"])
+        self.assertEqual("connect_saved_repository", request["action"])
+        self.assertNotIn("token", request)
+
+    def test_workflow_selection_is_left_to_backend_when_not_specified(self):
+        client = desktop_client.DesktopBackendClient()
+        with patch.object(client, "call", return_value={}) as call:
+            client.list_workflow_tag_runs(reset=True)
+        call.assert_called_once_with("list_workflow_tag_runs", reset=True, workflow_name=None)
+        with patch.object(client, "call", return_value={}) as call:
+            client.list_workflow_tag_runs(workflow_name="custom.yaml")
+        call.assert_called_once_with("list_workflow_tag_runs", reset=False, workflow_name="custom.yaml")
 
     def test_saved_settings_keep_gui_visible_workspace_path(self):
         client = desktop_client.DesktopBackendClient()

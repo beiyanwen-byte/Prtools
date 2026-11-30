@@ -1,7 +1,7 @@
-"""Checks for common accidental privacy leaks in tracked text files.
+"""Checks tracked and untracked project text files for common privacy leaks.
 
 This is a heuristic, not a guarantee. It deliberately does not read ignored
-local settings, credential stores or Git internals.
+local settings, credential stores or Git internals; screenshots still need visual review.
 """
 
 import re
@@ -29,9 +29,9 @@ CHECKS = {
 
 
 class TrackedPrivacyTest(unittest.TestCase):
-    def test_tracked_files_do_not_contain_common_private_data_patterns(self):
+    def test_project_files_do_not_contain_common_private_data_patterns(self):
         try:
-            result = subprocess.run(["git", "ls-files", "-z", "--cached"], cwd=ROOT,
+            result = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT,
                                     capture_output=True, timeout=15, check=False)
         except (OSError, subprocess.TimeoutExpired):
             self.skipTest("Git workspace is unavailable")
