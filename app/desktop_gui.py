@@ -58,7 +58,6 @@ class DesktopApp(tk.Tk):
         self.special_reviewers = set()
         self.draft_context = None
         self.result_url = ""
-        self._compare_after_id = None
         self._tag_resize_after_id = None
         self._tag_canvas_width = None
         self._environment_check_after_id = None
@@ -212,6 +211,8 @@ class DesktopApp(tk.Tk):
         ttk.Label(tag_controls, text="搜索 Tag").grid(row=0, column=2, padx=(0, 6))
         self.tag_search_entry = ttk.Entry(tag_controls, textvariable=self.tag_search, state="disabled")
         self.tag_search_entry.grid(row=0, column=3, sticky="ew")
+        self.tag_refresh_button = ttk.Button(tag_controls, text="刷新 / Refresh", command=self.refresh_tags, state="disabled")
+        self.tag_refresh_button.grid(row=0, column=4, padx=(6, 0))
         self.tag_related_checkbox = ttk.Checkbutton(
             tag_controls, text="显示其他关联分支 / Show other reachable branches",
             variable=self.tag_show_related, command=self._render_branch_tags, state="disabled")
@@ -735,10 +736,6 @@ class DesktopApp(tk.Tk):
             text="点击 Tags 标签页时再加载远端 Tag / Remote tags load when the Tags tab is opened")
         self.sign_out_button.configure(state="normal")
         self._update_controls()
-        if (self.remote_fresh and self._selected_remote_branch(self.base)
-                and self._selected_remote_branch(self.source)
-                and self._selected_remote_branch(self.base) != self._selected_remote_branch(self.source)):
-            self._schedule_auto_compare()
         if self._tag_tab_is_selected():
             self._queue_branch_tag_load()
         elif self.notebook.select() == str(self.workflow_tab):
@@ -749,14 +746,24 @@ class DesktopApp(tk.Tk):
             self.status.set("先连接本地仓库 / Connect a local repository first")
             return
 
+        if self.busy:
+            return
+        self.remote_fresh = False
+        self.tags_fresh = False
+        self.tag_load_pending = False
+        self._invalidate_selection()
+        self._reset_workflow_view()
+        self.tag_result.configure(text="正在刷新；旧数据已过期 / Refreshing; previous data is stale")
+
         def work():
             result = self.backend.fetch_remote()
             branches = self.backend.load_branches()
             return result, branches
 
-        self._run_async("Fetch origin，更新本地远程跟踪分支… / Fetching origin…", work, self._fetched)
+        self._run_async("Fetch origin，更新本地远程跟踪分支… / Fetching origin…", work, self._fetched,
+                        on_error=self._tags_refresh_failed)
 
-    def _fetched(self, result):
+    def _fetched(self, result, *, queue_load=True, preserve_tags=False):
         fetch, branches = result
         self.tag_load_pending = False
         old_base = self._selected_remote_branch(self.base)
@@ -768,8 +775,9 @@ class DesktopApp(tk.Tk):
         self._filter_branch_options()
         self.base.set(f"origin/{old_base}" if old_base in self.remote_branches else "")
         self.source.set(f"origin/{old_source}" if old_source in self.remote_branches else "")
-        self.branch_tag_data = []
-        self._render_branch_tags()
+        if not preserve_tags:
+            self.branch_tag_data = []
+            self._render_branch_tags()
         self._reset_workflow_view()
         self.comparison = None
         self.inspection = None
@@ -782,18 +790,48 @@ class DesktopApp(tk.Tk):
         self.status.set(
             f"Fetch 完成：{fetch['count']} 个远程分支，新增 {fetch['added']}，更新 {fetch['updated']} / "
             f"Fetch complete: {fetch['count']} branches, {fetch['added']} new, {fetch['updated']} updated")
+        if (old_base and old_base not in self.remote_branches) or (old_source and old_source not in self.remote_branches):
+            self.status.set(self.status.get() + "；原选分支已不可用，请重新选择 / A selected branch is unavailable; select it again")
         self.tag_result.configure(
             text="点击 Tags 标签页时再加载远端 Tag / Remote tags load when the Tags tab is opened")
         self._update_controls()
-        if (self._selected_remote_branch(self.base) and self._selected_remote_branch(self.source)
-                and self._selected_remote_branch(self.base) != self._selected_remote_branch(self.source)):
-            self._schedule_auto_compare()
-        if self._tag_tab_is_selected():
+        if queue_load and self._tag_tab_is_selected():
             self._queue_branch_tag_load()
-        elif self.notebook.select() == str(self.workflow_tab):
+        elif queue_load and self.notebook.select() == str(self.workflow_tab):
             self._queue_workflow_load()
 
-    def load_branch_tags(self):
+    def refresh_tags(self):
+        if not self.repo_info or self.busy:
+            return
+        self.remote_fresh = False
+        self.tags_fresh = False
+        self.tag_load_pending = False
+        self._invalidate_selection()
+        self._reset_workflow_view()
+        self.tag_result.configure(text="正在刷新；旧数据已过期 / Refreshing; previous data is stale")
+
+        def work():
+            result = self.backend.fetch_remote()
+            return result, self.backend.load_branches()
+
+        self._run_async("刷新远程分支和 Tags… / Refreshing remote branches and tags…", work,
+                        self._tags_branches_refreshed, on_error=self._tags_refresh_failed)
+
+    def _tags_branches_refreshed(self, result):
+        self._fetched(result, queue_load=False, preserve_tags=True)
+        if self.notebook.select() == str(self.workflow_tab):
+            self.workflow_load_pending = True
+        self.tag_result.configure(text="分支已刷新，正在刷新 Tags；旧数据已过期 / Refreshing tags; previous data is stale")
+        self.load_branch_tags(update_status=False)
+
+    def _tags_refresh_failed(self, error):
+        self.remote_fresh = False
+        self.tags_fresh = False
+        self.tag_load_pending = False
+        self.tag_result.configure(text="刷新失败，现有数据已过期；请重试 / Refresh failed; displayed data is stale. Retry.")
+        self.status.set(error.message)
+
+    def load_branch_tags(self, *, update_status=True):
         if not self.repo_info:
             self.tag_result.configure(text="先连接本地仓库 / Connect a local repository first")
             return
@@ -809,11 +847,12 @@ class DesktopApp(tk.Tk):
         self.tag_load_pending = False
         self._run_async("整理远程分支与可达 Tags… / Mapping remote tags to branches…",
                         self.backend.list_branch_tags, self._branch_tags_loaded,
-                        on_error=self._branch_tags_failed)
+                        on_error=self._branch_tags_failed, update_status=update_status)
 
     def _branch_tags_failed(self, error):
         self.tags_fresh = False
-        self.tag_result.configure(text="Tag 加载失败，请切换标签页重试 / Tag loading failed; reopen this tab to retry")
+        self.tag_load_pending = False
+        self.tag_result.configure(text="Tag 加载失败，现有数据已过期；请点击刷新重试 / Tag loading failed; displayed data is stale. Press Refresh to retry.")
         self.status.set(error.message)
 
     def _branch_tags_loaded(self, result):
@@ -1239,6 +1278,8 @@ class DesktopApp(tk.Tk):
         return "break"
 
     def _render_branch_tags(self, *, preserve_scroll=False):
+        current_message = str(self.tag_result.cget("text"))
+        stale_message = current_message if not self.tags_fresh and "过期" in current_message else ""
         position = self.tag_list.yview()[0] if preserve_scroll else 0.0
         self.tag_list.delete("all")
         self.tag_header.delete("all")
@@ -1319,6 +1360,8 @@ class DesktopApp(tk.Tk):
             self.tag_result.configure(
                 text=f"找到 {rendered} 个匹配分支；每行最多 5 个关联 Tag（不代表创建分支） / "
                      f"{rendered} matching branches; up to 5 reachable tags per row")
+        if stale_message:
+            self.tag_result.configure(text=stale_message)
 
     def _tag_list_click(self, event):
         if self.busy or not self.repo_info or not self.remote_fresh or not self.tags_fresh:
@@ -1462,7 +1505,8 @@ class DesktopApp(tk.Tk):
         base = self._selected_remote_branch(self.base)
         source = self._selected_remote_branch(self.source)
         if not self.repo_info or not self.remote_fresh or self.busy or not (base or source):
-            self._schedule_auto_compare()
+            if base or source:
+                self.status.set("分支已选择；请按比较按钮 / Branch selected; press Compare")
             return
         self._run_async("记住此仓库的分支选择… / Remembering branch selection…",
                         lambda: self.backend.remember_branch_selection(base, source),
@@ -1470,45 +1514,20 @@ class DesktopApp(tk.Tk):
                         on_error=self._branch_selection_save_failed)
 
     def _branch_selection_saved(self, _result):
-        self.status.set("已记住此仓库的分支选择 / Branch selection saved for this repository")
-        self._schedule_auto_compare()
+        self.status.set("已记住此仓库的分支选择；请按比较按钮 / Branch selection saved; press Compare")
 
     def _branch_selection_save_failed(self, error):
-        self.status.set("分支选择未能保存 / Branch selection could not be saved")
+        self.status.set("分支选择未能保存；选择仍可用于比较 / Branch selection could not be saved; it can still be compared")
         messagebox.showwarning("分支选择未保存 / Branches not saved", error.message, parent=self)
-        self._schedule_auto_compare()
-
-    def _schedule_auto_compare(self):
-        if self._compare_after_id:
-            try:
-                self.after_cancel(self._compare_after_id)
-            except tk.TclError:
-                pass
-            self._compare_after_id = None
-        base = self._selected_remote_branch(self.base)
-        source = self._selected_remote_branch(self.source)
-        if self.busy or not self.remote_fresh or not base or not source or base == source:
-            return
-        self._compare_after_id = self.after(350, self._run_auto_compare)
-
-    def _run_auto_compare(self):
-        self._compare_after_id = None
-        if self.busy:
-            self._compare_after_id = self.after(200, self._run_auto_compare)
-            return
-        self.compare()
 
     def compare(self):
-        if self._compare_after_id:
-            try:
-                self.after_cancel(self._compare_after_id)
-            except tk.TclError:
-                pass
-            self._compare_after_id = None
+        if not self.repo_info or not self.remote_fresh or self.busy:
+            return
         base, source = self._selected_remote_branch(self.base), self._selected_remote_branch(self.source)
-        if not base or not source or base == source:
+        if not base or not source or base == source or base not in self.remote_branches or source not in self.remote_branches:
             self.status.set("请选择两个不同的远程分支 / Choose two distinct remote branches")
             return
+        self._invalidate_selection()
         self._run_async("读取远程比较… / Comparing remote branches…",
                         lambda: self.backend.compare(base, source), self._compared)
 
@@ -1977,20 +1996,16 @@ class DesktopApp(tk.Tk):
         self.file_items = []
         self.file_tree_files.clear()
         self._set_patch("Compare the new branch pair to view remote patches.")
-        self._clear_commit_history("分支已变更，请等待重新比较 / Branch changed; waiting for comparison")
-        self.summary.set("分支选择已变更，正在重新比较 / Branch selection changed; comparison will rerun")
+        self._clear_commit_history("分支已变更，请点击比较 / Branch changed; press Compare")
+        self.summary.set("分支选择已变更，请点击比较 / Branch selection changed; press Compare")
+        self.verified_reviewers.clear()
+        self._render_selected_reviewers()
         self.pr_result.configure(text="")
         self.pr_link.configure(text="")
         self.result_url = ""
         self._update_controls()
 
     def _clear_repository_state(self, *, keep_path=False):
-        if self._compare_after_id:
-            try:
-                self.after_cancel(self._compare_after_id)
-            except tk.TclError:
-                pass
-            self._compare_after_id = None
         self.backend.sign_out()
         self.repo_info = None
         self.remote_fresh = False
@@ -2145,13 +2160,18 @@ class DesktopApp(tk.Tk):
         search_state = "normal" if self.repo_info and not self.busy else "disabled"
         self.base_search_entry.configure(state=search_state)
         self.source_search_entry.configure(state=search_state)
+        base = self._selected_remote_branch(self.base)
+        source = self._selected_remote_branch(self.source)
         self.compare_button.configure(
-            state="normal" if self.repo_info and self.remote_fresh and not self.busy else "disabled")
+            state="normal" if self.repo_info and self.remote_fresh and not self.busy
+            and base and source and base != source and base in self.remote_branches
+            and source in self.remote_branches else "disabled")
         self.reviewer_search_button.configure(state="normal" if self.comparison and not self.busy else "disabled")
         self.reviewer_add_button.configure(state="normal" if self.reviewers and not self.busy else "disabled")
         self.reviewer_remove_button.configure(state="normal" if self.selected_reviewers and not self.busy else "disabled")
         self.save_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
         self.fetch_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
+        self.tag_refresh_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
         tag_search_state = "normal" if self.repo_info and self.tags_fresh and not self.busy else "disabled"
         self.tag_branch_search_entry.configure(state=tag_search_state)
         self.tag_search_entry.configure(state=tag_search_state)
@@ -2245,7 +2265,7 @@ class DesktopApp(tk.Tk):
             self._drain_after_id = None
 
     def destroy(self):
-        for attribute in ("_drain_after_id", "_restore_after_id", "_compare_after_id",
+        for attribute in ("_drain_after_id", "_restore_after_id",
                           "_tag_resize_after_id", "_environment_check_after_id"):
             after_id = getattr(self, attribute, None)
             if after_id:
