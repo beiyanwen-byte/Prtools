@@ -21,6 +21,11 @@ def dispatch(backend, request):
     if action == "connect_repository":
         return backend.connect_repository(request.get("path", ""), token=request.get("token"),
                                           expected_repository=request.get("expected_repository"))
+    if action == "connect_saved_repository":
+        return backend.connect_saved_repository(request.get("path", ""),
+                                                expected_repository=request.get("expected_repository"))
+    if action == "save_repository_credential":
+        return backend.save_repository_credential()
     if action == "load_branches":
         return {"branches": backend.load_branches()}
     if action == "fetch_remote":
@@ -29,7 +34,9 @@ def dispatch(backend, request):
         return backend.list_branch_tags()
     if action == "list_workflow_tag_runs":
         return backend.list_workflow_tag_runs(reset=request.get("reset") is True,
-                                              workflow_name=request.get("workflow_name") or "build-and-push")
+                                              workflow_name=request.get("workflow_name"))
+    if action == "workflow_run_approvals":
+        return backend.workflow_run_approvals(request.get("run_id"))
     if action == "suggest_tag_name":
         return backend.suggest_tag_name(request.get("branch", ""))
     if action == "create_remote_tag":

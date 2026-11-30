@@ -95,7 +95,7 @@ class DesktopBackendClient:
 
     def call(self, action, **fields):
         with self._lock:
-            if action in ("describe_repository", "connect_repository", "remember_local_repository_path"):
+            if action in ("describe_repository", "connect_repository", "connect_saved_repository", "remember_local_repository_path"):
                 path = fields.get("path", "")
                 self._start(path)
                 if self._mode and self._mode[0] == "wsl" and action != "remember_local_repository_path":
@@ -142,6 +142,12 @@ class DesktopBackendClient:
         return self.call("connect_repository", path=path, token=token,
                          expected_repository=expected_repository)
 
+    def connect_saved_repository(self, path, *, expected_repository=None):
+        return self.call("connect_saved_repository", path=path, expected_repository=expected_repository)
+
+    def save_repository_credential(self):
+        return self.call("save_repository_credential")
+
     def load_branches(self):
         return self.call("load_branches")["branches"]
 
@@ -153,7 +159,10 @@ class DesktopBackendClient:
 
     def list_workflow_tag_runs(self, *, reset=False, workflow_name=None):
         return self.call("list_workflow_tag_runs", reset=reset,
-                         workflow_name=(workflow_name or "build-and-deploy"))
+                         workflow_name=workflow_name)
+
+    def workflow_run_approvals(self, run_id):
+        return self.call("workflow_run_approvals", run_id=run_id)
 
     def suggest_tag_name(self, branch):
         return self.call("suggest_tag_name", branch=branch)

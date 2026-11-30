@@ -18,18 +18,17 @@ except (ImportError, OSError):
     report_tk_startup_error()
     raise SystemExit(1)
 
-from desktop_backend import DesktopBackendError
+from desktop_backend import DesktopBackendError, default_workflow_name, uses_pom_tag_suggestion
 from desktop_client import DesktopBackendClient
 from environment_check import run_environment_check
-import windows_repository_credentials as repository_credentials
 
 
 class DesktopApp(tk.Tk):
     def __init__(self, backend=None):
         super().__init__()
         self.title("GitHub PR 小助手 · Desktop")
-        self.geometry("1180x850")
-        self.minsize(940, 680)
+        self.geometry("1280x820")
+        self.minsize(1120, 720)
         self.backend = backend or DesktopBackendClient()
         self.events = queue.Queue()
         self.busy = False
@@ -43,6 +42,7 @@ class DesktopApp(tk.Tk):
         self.workflow_rows = []
         self.workflow_refreshed_at = ""
         self._workflow_selected_index = None
+        self._pending_workflow_approval_row = None
         self.comparison = None
         self.inspection = None
         self.file_items = []
@@ -62,6 +62,8 @@ class DesktopApp(tk.Tk):
         self._tag_resize_after_id = None
         self._tag_canvas_width = None
         self._environment_check_after_id = None
+        self._commit_sash_initialized = False
+        self._workflow_sash_initialized = False
 
         self.repo_path = tk.StringVar()
         self.workspace_path = tk.StringVar()
@@ -92,7 +94,22 @@ class DesktopApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._close)
 
     def _build(self):
-        outer = ttk.Frame(self, padding=14)
+        self.style = ttk.Style(self)
+        if "clam" in self.style.theme_names():
+            self.style.theme_use("clam")
+        self.style.configure("DeskTitle.TLabel", font=("Segoe UI", 18, "bold"), foreground="#172b4d")
+        self.style.configure("DeskSubtitle.TLabel", font=("Segoe UI", 10), foreground="#57606a")
+        self.style.configure("DeskStatus.TLabel", padding=(8, 5), background="#f1f5f9", foreground="#334155")
+        self.style.configure("DeskCard.TLabelframe", padding=8)
+        self.style.configure("DeskCard.TLabelframe.Label", font=("Segoe UI", 10, "bold"), foreground="#344054")
+        self.style.configure("Desk.Treeview", rowheight=26, font=("Segoe UI", 9))
+        self.style.configure("Desk.Treeview.Heading", font=("Segoe UI", 9, "bold"))
+        self.style.configure("Accent.TButton", font=("Segoe UI", 9, "bold"), foreground="#ffffff",
+                             background="#0969da", borderwidth=0, padding=(12, 6))
+        self.style.map("Accent.TButton",
+                       foreground=[("disabled", "#6e7781"), ("!disabled", "#ffffff")],
+                       background=[("disabled", "#d0d7de"), ("active", "#0550ae"), ("!disabled", "#0969da")])
+        outer = ttk.Frame(self, padding=10)
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(1, weight=1)
@@ -105,7 +122,9 @@ class DesktopApp(tk.Tk):
         self.browse_button.grid(row=0, column=1)
         panes = ttk.Panedwindow(outer, orient="horizontal")
         panes.grid(row=1, column=0, sticky="nsew")
-        sidebar = ttk.LabelFrame(panes, text="Git 仓库 / Repositories", padding=8)
+        sidebar = ttk.LabelFrame(panes, text="Git 仓库 / Repositories", padding=8, width=220)
+        self.repo_sidebar = sidebar
+        sidebar.configure(width=220)
         sidebar.rowconfigure(0, weight=1)
         sidebar.columnconfigure(0, weight=1)
         self.repo_tree = ttk.Treeview(sidebar, show="tree", selectmode="browse")
@@ -115,12 +134,12 @@ class DesktopApp(tk.Tk):
         self.repo_tree.configure(yscrollcommand=repo_scroll.set)
         self.repo_tree.bind("<<TreeviewSelect>>", self._repository_selected)
         root = ttk.Frame(panes, padding=(12, 0, 0, 0))
-        panes.add(sidebar, weight=1)
-        panes.add(root, weight=4)
+        panes.add(sidebar, weight=0)
+        panes.add(root, weight=1)
         root.columnconfigure(0, weight=1)
         root.rowconfigure(3, weight=1)
 
-        ttk.Label(root, text="GitHub PR 小助手", font=("Segoe UI", 17, "bold")).grid(
+        ttk.Label(root, text="GitHub PR 小助手", style="DeskTitle.TLabel").grid(
             row=0, column=0, sticky="w")
         ttk.Label(root, textvariable=self.account).grid(row=0, column=1, sticky="e", padx=8)
         self.sign_out_button = ttk.Button(root, text="断开 / Sign out", command=self.sign_out, state="disabled")
@@ -173,10 +192,10 @@ class DesktopApp(tk.Tk):
         workflow_tab = ttk.Frame(notebook, padding=8)
         self.tags_tab = tags_tab
         self.workflow_tab = workflow_tab
+        notebook.add(workflow_tab, text="Workflow / 部署")
+        notebook.add(tags_tab, text="Tags / 标签")
         notebook.add(diff_tab, text="代码差异 / Changes")
         notebook.add(pr_tab, text="PR 与审核人 / PR & Reviewers")
-        notebook.add(tags_tab, text="Tags / 标签")
-        notebook.add(workflow_tab, text="Workflow / 部署")
         notebook.add(commits_tab, text="Source 提交记录 / Source Commits")
         notebook.add(activity_tab, text="运行日志 / Activity")
         notebook.bind("<<NotebookTabChanged>>", self._notebook_tab_changed)
@@ -215,71 +234,87 @@ class DesktopApp(tk.Tk):
         self.tag_list.bind("<MouseWheel>", self._tag_list_mousewheel)
         self.tag_list.bind("<Button-4>", lambda _event: self.tag_list.yview_scroll(-3, "units"))
         self.tag_list.bind("<Button-5>", lambda _event: self.tag_list.yview_scroll(3, "units"))
-        self.tag_result = ttk.Label(tags_tab, text="", wraplength=1060)
+        self.tag_result = ttk.Label(tags_tab, text="", wraplength=800)
         self.tag_result.grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
         workflow_tab.columnconfigure(0, weight=1)
-        workflow_tab.rowconfigure(1, weight=3)
-        workflow_tab.rowconfigure(2, weight=2)
+        workflow_tab.rowconfigure(1, weight=1)
         workflow_header = ttk.Frame(workflow_tab)
         workflow_header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         workflow_header.columnconfigure(0, weight=1)
         self.workflow_name = tk.StringVar(value="")
         ttk.Label(workflow_header, text="Workflow · 只读 / Read only").grid(row=0, column=0, sticky="w")
         self.workflow_name_entry = ttk.Entry(workflow_header, textvariable=self.workflow_name, width=28, state="readonly")
+        self.workflow_name_entry.grid(row=0, column=1, padx=(6, 0))
         self.workflow_refresh_button = ttk.Button(workflow_header, text="刷新 / Refresh",
                                                   command=lambda: self.load_workflow_tags(reset=True))
         self.workflow_refresh_button.grid(row=0, column=2, padx=(6, 0))
         self.workflow_more_button = ttk.Button(workflow_header, text="加载更多 / Load more",
                                                command=lambda: self.load_workflow_tags(reset=False))
         self.workflow_more_button.grid(row=0, column=3, padx=(6, 0))
-        workflow_list_frame = ttk.Frame(workflow_tab)
-        workflow_list_frame.grid(row=1, column=0, sticky="nsew")
+        workflow_panes = ttk.Panedwindow(workflow_tab, orient="horizontal")
+        workflow_panes.grid(row=1, column=0, sticky="nsew")
+        self.workflow_panes = workflow_panes
+        workflow_list_frame = ttk.Frame(workflow_panes, padding=(0, 0, 8, 0))
+        workflow_panes.add(workflow_list_frame, weight=3)
+        workflow_panes.bind("<Map>", self._initialize_workflow_sash, add="+")
         workflow_list_frame.rowconfigure(0, weight=1)
         workflow_list_frame.columnconfigure(0, weight=1)
         self.workflow_list = ttk.Treeview(
-            workflow_list_frame, columns=("state", "success", "pending", "failed", "branches", "time", "run"),
-            selectmode="browse")
+            workflow_list_frame, columns=("state", "environment", "time", "run"),
+            selectmode="browse", style="Desk.Treeview")
         self.workflow_list.heading("#0", text="Tag / ref")
-        self.workflow_list.column("#0", width=180)
+        self.workflow_list.column("#0", width=110, stretch=False)
         for column, title, width in (
-                ("state", "Workflow 状态", 115), ("success", "部署 Job 成功", 190),
-                ("pending", "等待 / 运行", 180), ("failed", "失败 / 取消", 160),
-                ("branches", "关联分支", 260), ("time", "运行创建时间", 180),
-                ("run", "运行编号", 100)):
+                ("state", "状态 / Status", 90), ("environment", "Env / 部署", 110),
+                ("time", "更新时间 / Updated", 120), ("run", "Run", 55)):
             self.workflow_list.heading(column, text=title)
-            self.workflow_list.column(column, width=width, stretch=column in ("success", "pending", "failed", "branches"))
+            self.workflow_list.column(column, width=width, stretch=column == "environment")
         self.workflow_list.grid(row=0, column=0, sticky="nsew")
         workflow_scroll = ttk.Scrollbar(workflow_list_frame, orient="vertical", command=self.workflow_list.yview)
         workflow_scroll.grid(row=0, column=1, sticky="ns")
-        workflow_horizontal = ttk.Scrollbar(workflow_list_frame, orient="horizontal", command=self.workflow_list.xview)
-        workflow_horizontal.grid(row=1, column=0, sticky="ew")
-        self.workflow_list.configure(yscrollcommand=workflow_scroll.set, xscrollcommand=workflow_horizontal.set)
+        self.workflow_list.configure(yscrollcommand=workflow_scroll.set)
         self.workflow_list.tag_configure("has_failures", foreground="#b42318")
         self.workflow_list.bind("<<TreeviewSelect>>", self._workflow_selected)
-        workflow_detail = ttk.LabelFrame(workflow_tab, text="运行详情 / Run details")
-        workflow_detail.grid(row=2, column=0, sticky="nsew", pady=(6, 0))
+        workflow_detail = ttk.LabelFrame(workflow_panes, text="运行详情 / Run details", padding=8)
+        workflow_panes.add(workflow_detail, weight=2)
         workflow_detail.rowconfigure(0, weight=1)
         workflow_detail.columnconfigure(0, weight=1)
-        self.workflow_detail = tk.Text(workflow_detail, wrap="word", height=7, state="disabled")
-        self.workflow_detail.grid(row=0, column=0, columnspan=2, sticky="nsew")
-        workflow_detail_scroll = ttk.Scrollbar(workflow_detail, orient="vertical", command=self.workflow_detail.yview)
-        workflow_detail_scroll.grid(row=0, column=2, sticky="ns")
-        self.workflow_detail.configure(yscrollcommand=workflow_detail_scroll.set)
+        self.workflow_detail_canvas = tk.Canvas(workflow_detail, highlightthickness=0, background="#f2f5f8")
+        self.workflow_detail_canvas.grid(row=0, column=0, sticky="nsew")
+        self.workflow_detail_scrollbar = ttk.Scrollbar(
+            workflow_detail, orient="vertical", command=self.workflow_detail_canvas.yview)
+        self.workflow_detail_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.workflow_detail_canvas.configure(yscrollcommand=self.workflow_detail_scrollbar.set)
+        self._workflow_detail_content = ttk.Frame(self.workflow_detail_canvas, padding=(4, 4, 12, 4))
+        self._workflow_detail_content.columnconfigure(0, weight=1)
+        self._workflow_detail_window = self.workflow_detail_canvas.create_window(
+            (0, 0), window=self._workflow_detail_content, anchor="nw")
+        self._workflow_detail_labels = []
+        self._workflow_detail_wraplength = 800
+        self._workflow_detail_content.bind("<Configure>", self._workflow_detail_content_configured)
+        self.workflow_detail_canvas.bind("<Configure>", self._workflow_detail_canvas_configured)
+        self.workflow_detail_canvas.bind("<MouseWheel>", self._workflow_detail_mousewheel)
+        self.workflow_detail_canvas.bind("<Button-4>", lambda _event: self.workflow_detail_canvas.yview_scroll(-3, "units"))
+        self.workflow_detail_canvas.bind("<Button-5>", lambda _event: self.workflow_detail_canvas.yview_scroll(3, "units"))
+        workflow_actions = ttk.Frame(workflow_detail)
+        workflow_actions.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        workflow_actions.columnconfigure(0, weight=1)
         self.workflow_related_checkbox = ttk.Checkbutton(
-            workflow_detail, text="显示其他关联分支 / Show other reachable branches",
+            workflow_actions, text="显示其他关联分支 / Show other reachable branches",
             variable=self.workflow_show_related, command=self._workflow_selected)
-        self.workflow_related_checkbox.grid(row=1, column=0, sticky="w", pady=(6, 0))
-        self.workflow_open_button = ttk.Button(workflow_detail, text="在 GitHub 查看 / Open on GitHub",
+        self.workflow_related_checkbox.grid(row=0, column=0, sticky="w")
+        self.workflow_open_button = ttk.Button(workflow_actions, text="在 GitHub 查看 / Open on GitHub",
                                                command=self._open_workflow_run)
-        self.workflow_open_button.grid(row=1, column=1, sticky="e", pady=(6, 0))
-        self.workflow_result = ttk.Label(workflow_tab, text="打开页面时加载 / Loaded when opened", wraplength=1060)
-        self.workflow_result.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        self.workflow_open_button.grid(row=0, column=1, sticky="e")
+        self._set_workflow_detail_message("选择运行查看详情 / Select a run to view details")
+        self.workflow_result = ttk.Label(workflow_tab, text="打开页面时加载 / Loaded when opened", wraplength=800)
+        self.workflow_result.grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
         commits_tab.columnconfigure(0, weight=1)
         commits_tab.rowconfigure(1, weight=1)
         self.commit_summary = tk.StringVar(value="Fetch origin and compare remote branches to view source history.")
-        ttk.Label(commits_tab, textvariable=self.commit_summary, wraplength=1060).grid(
+        ttk.Label(commits_tab, textvariable=self.commit_summary, wraplength=800).grid(
             row=0, column=0, sticky="ew", pady=(0, 6))
         commit_panes = ttk.Panedwindow(commits_tab, orient="vertical")
         commit_panes.grid(row=1, column=0, sticky="nsew")
@@ -311,6 +346,8 @@ class DesktopApp(tk.Tk):
         self.commit_view.configure(yscrollcommand=detail_scroll.set)
         commit_panes.add(commit_list_frame, weight=3)
         commit_panes.add(commit_detail_frame, weight=2)
+        self.commit_panes = commit_panes
+        commit_panes.bind("<Map>", self._initialize_commit_sash, add="+")
 
         activity_header = ttk.Frame(activity_tab)
         activity_header.pack(fill="x", pady=(0, 6))
@@ -321,17 +358,33 @@ class DesktopApp(tk.Tk):
         activity_content.pack(fill="both", expand=True)
         activity_content.rowconfigure(0, weight=1)
         activity_content.columnconfigure(0, weight=1)
-        self.activity_view = tk.Text(activity_content, wrap="word", font=("Consolas", 10), state="disabled")
+        self.activity_view = ttk.Treeview(
+            activity_content, columns=("time", "stage", "outcome", "detail"),
+            show="headings", style="Desk.Treeview")
+        for column, title, width in (("time", "时间 / Time", 110), ("stage", "操作 / Operation", 180),
+                                     ("outcome", "结果 / Result", 100), ("detail", "详情 / Details", 520)):
+            self.activity_view.heading(column, text=title)
+            self.activity_view.column(column, width=width, stretch=column == "detail", anchor="w")
         self.activity_view.grid(row=0, column=0, sticky="nsew")
         activity_scroll = ttk.Scrollbar(activity_content, orient="vertical", command=self.activity_view.yview)
         activity_scroll.grid(row=0, column=1, sticky="ns")
-        self.activity_view.configure(yscrollcommand=activity_scroll.set)
+        activity_horizontal = ttk.Scrollbar(activity_content, orient="horizontal", command=self.activity_view.xview)
+        activity_horizontal.grid(row=1, column=0, sticky="ew")
+        self.activity_view.configure(yscrollcommand=activity_scroll.set, xscrollcommand=activity_horizontal.set)
+        self.activity_view.tag_configure("ok", foreground="#18794e")
+        self.activity_view.tag_configure("warning", foreground="#8a5a00")
+        self.activity_view.tag_configure("error", foreground="#b42318")
+        self.activity_view.tag_configure("started", foreground="#57606a")
+        self.activity_view.tag_configure("skipped", foreground="#6e7781")
 
         diff_tab.columnconfigure(0, weight=1)
         diff_tab.rowconfigure(1, weight=1)
         self.summary = tk.StringVar(value="选择远程分支并比较 / Select remote branches and compare")
-        ttk.Label(diff_tab, textvariable=self.summary, wraplength=1060).grid(
-            row=0, column=0, sticky="ew", pady=(0, 8))
+        summary_card = ttk.LabelFrame(diff_tab, text="比较摘要 / Comparison summary", style="DeskCard.TLabelframe")
+        summary_card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        summary_card.columnconfigure(0, weight=1)
+        ttk.Label(summary_card, textvariable=self.summary, style="DeskSubtitle.TLabel",
+                  wraplength=900, justify="left").grid(row=0, column=0, sticky="ew")
         panes = ttk.Panedwindow(diff_tab, orient="horizontal")
         panes.grid(row=1, column=0, sticky="nsew")
         left, right = ttk.Frame(panes), ttk.Frame(panes)
@@ -366,14 +419,31 @@ class DesktopApp(tk.Tk):
         self.patch.tag_configure("del", foreground="#82071e", background="#ffebe9")
         self.patch.tag_configure("hunk", foreground="#0550ae", background="#ddf4ff")
 
-        pr_tab.columnconfigure(1, weight=1)
-        pr_tab.rowconfigure(3, weight=1)
-        ttk.Label(pr_tab, text="标题 / Title").grid(row=0, column=0, sticky="nw", padx=(0, 8), pady=4)
-        ttk.Entry(pr_tab, textvariable=self.title_var).grid(row=0, column=1, columnspan=3, sticky="ew", pady=4)
-        ttk.Label(pr_tab, text="正文 / Description").grid(row=1, column=0, sticky="nw", padx=(0, 8), pady=4)
-        self.body = tk.Text(pr_tab, height=8, wrap="word")
+        pr_tab.columnconfigure(0, weight=1)
+        pr_tab.rowconfigure(0, weight=1)
+        pr_scroll_frame = ttk.Frame(pr_tab)
+        pr_scroll_frame.grid(row=0, column=0, sticky="nsew")
+        pr_scroll_frame.columnconfigure(0, weight=1)
+        pr_scroll_frame.rowconfigure(0, weight=1)
+        self.pr_canvas = tk.Canvas(pr_scroll_frame, highlightthickness=0, background="#f2f5f8")
+        self.pr_canvas.grid(row=0, column=0, sticky="nsew")
+        pr_scroll = ttk.Scrollbar(pr_scroll_frame, orient="vertical", command=self.pr_canvas.yview)
+        pr_scroll.grid(row=0, column=1, sticky="ns")
+        self.pr_canvas.configure(yscrollcommand=pr_scroll.set)
+        self.pr_content = ttk.Frame(self.pr_canvas, padding=4)
+        self.pr_content.columnconfigure(1, weight=1)
+        self._pr_canvas_window = self.pr_canvas.create_window((0, 0), window=self.pr_content, anchor="nw")
+        self.pr_content.bind("<Configure>", self._pr_content_configured)
+        self.pr_canvas.bind("<Configure>", self._pr_canvas_configured)
+        self.pr_canvas.bind("<MouseWheel>", self._pr_mousewheel)
+        self.pr_canvas.bind("<Button-4>", lambda _event: self.pr_canvas.yview_scroll(-3, "units"))
+        self.pr_canvas.bind("<Button-5>", lambda _event: self.pr_canvas.yview_scroll(3, "units"))
+        ttk.Label(self.pr_content, text="标题 / Title").grid(row=0, column=0, sticky="nw", padx=(0, 8), pady=4)
+        ttk.Entry(self.pr_content, textvariable=self.title_var).grid(row=0, column=1, columnspan=3, sticky="ew", pady=4)
+        ttk.Label(self.pr_content, text="正文 / Description").grid(row=1, column=0, sticky="nw", padx=(0, 8), pady=4)
+        self.body = tk.Text(self.pr_content, height=8, wrap="word")
         self.body.grid(row=1, column=1, columnspan=3, sticky="ew", pady=4)
-        reviewer_frame = ttk.LabelFrame(pr_tab, text="仓库可分配审核人 / Assignable reviewers", padding=8)
+        reviewer_frame = ttk.LabelFrame(self.pr_content, text="仓库可分配审核人 / Assignable reviewers", padding=8)
         reviewer_frame.grid(row=2, column=0, columnspan=4, sticky="ew", pady=8)
         reviewer_frame.columnconfigure(0, weight=1)
         reviewer_frame.columnconfigure(2, weight=1)
@@ -392,23 +462,26 @@ class DesktopApp(tk.Tk):
             reviewer_frame, text="移除 / Remove", command=self.remove_reviewer, state="disabled")
         self.reviewer_remove_button.grid(row=1, column=3, padx=5)
 
-        action_row = ttk.Frame(pr_tab)
+        action_row = ttk.Frame(self.pr_content)
         action_row.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(4, 0))
         action_row.columnconfigure(0, weight=1)
         self.save_button = ttk.Button(action_row, text="保存设置 / Save", command=self.save_settings, state="disabled")
         self.save_button.grid(row=0, column=1, padx=4)
         self.inspect_button = ttk.Button(action_row, text="检查已有 PR / Inspect", command=self.inspect, state="disabled")
         self.inspect_button.grid(row=0, column=2, padx=4)
-        self.create_button = ttk.Button(action_row, text="核对并创建 / Review & Create", command=self.confirm_create, state="disabled")
+        self.create_button = ttk.Button(action_row, text="核对并创建 / Review & Create", command=self.confirm_create,
+                                        state="disabled", style="Accent.TButton")
         self.create_button.grid(row=0, column=3, padx=(4, 0))
+        self.create_hint = ttk.Label(action_row, text="", wraplength=800)
+        self.create_hint.grid(row=1, column=0, columnspan=4, sticky="w", padx=4, pady=(3, 0))
 
-        self.pr_result = ttk.Label(pr_tab, text="", wraplength=1050)
+        self.pr_result = ttk.Label(self.pr_content, text="", wraplength=800)
         self.pr_result.grid(row=5, column=0, columnspan=4, sticky="w", pady=5)
-        self.pr_link = ttk.Label(pr_tab, text="", foreground="#0969da", cursor="hand2")
+        self.pr_link = ttk.Label(self.pr_content, text="", foreground="#0969da", cursor="hand2")
         self.pr_link.grid(row=6, column=0, columnspan=4, sticky="w")
         self.pr_link.bind("<Button-1>", lambda _event: webbrowser.open(self.result_url) if self.result_url else None)
 
-        ttk.Label(root, textvariable=self.status, wraplength=1120).grid(
+        ttk.Label(root, textvariable=self.status, wraplength=900).grid(
             row=4, column=0, columnspan=3, sticky="ew", pady=(7, 0))
         self._update_controls()
 
@@ -502,30 +575,35 @@ class DesktopApp(tk.Tk):
                     identity = self.backend.describe_repository(path)["repository"]
                     info = self.backend.connect_repository(path, token=token, expected_repository=identity)
                     try:
-                        repository_credentials.save(info["repository"], token)
-                    except repository_credentials.CredentialStorageError:
+                        self.backend.save_repository_credential()
+                    except DesktopBackendError as error:
+                        if error.code != "credential_store_unavailable":
+                            raise
                         info["credential_storage_warning"] = True
+                        info["credential_storage_hint"] = error.message
                 else:
                     helper_error = None
                     try:
                         info = self.backend.connect_repository(path)
                         identity = info["repository"]
                     except DesktopBackendError as error:
-                        if error.code not in ("credential_missing", "github_auth_failed", "github_access_denied"):
+                        if error.code not in ("credential_missing", "credential_helper_timeout", "credential_helper_unavailable",
+                                              "github_auth_failed", "github_access_denied", "github_sso_required"):
                             raise
                         helper_error = error
                         identity = self.backend.describe_repository(path)["repository"]
                     try:
-                        saved_token = repository_credentials.read(identity)
+                        saved_info = self.backend.connect_saved_repository(path, expected_repository=identity)
                         storage_unavailable = False
-                    except repository_credentials.CredentialStorageError:
-                        saved_token = None
+                    except DesktopBackendError as error:
+                        if error.code != "credential_store_unavailable":
+                            raise
+                        saved_info = None
                         storage_unavailable = True
-                    if saved_token:
-                        # An explicitly chosen repository credential remains the
-                        # user's selection even if a generic Git credential works.
-                        info = self.backend.connect_repository(
-                            path, token=saved_token, expected_repository=identity)
+                    if saved_info:
+                        # The worker reads the repository credential in the
+                        # repository's execution environment, never the GUI OS.
+                        info = saved_info
                     elif helper_error:
                         raise helper_error
                     elif storage_unavailable:
@@ -563,19 +641,23 @@ class DesktopApp(tk.Tk):
         if token:
             self.connect(token=token.strip())
 
-    def _apply_tag_rules(self, tag_rules):
-        self.tag_branch_search.set(tag_rules.get("branch_filter", ""))
+    def _apply_tag_rules(self, tag_rules, repository=""):
+        name = repository.rsplit("/", 1)[-1].casefold()
+        default_filter = ("env_d1_2b4" if name in ("example-common-model", "example-common-lib")
+                          else tag_rules.get("branch_filter", "env-d*"))
+        self.tag_branch_search.set(default_filter)
         self._tag_branch_default_active = True
         self.tag_suggestion_branches = {rule["branch"] for rule in tag_rules.get("suggestions", [])}
 
     def _connected(self, result):
         info, branches, draft, _fetch, fetch_error, branch_selection, tag_rules = result
         self.tag_load_pending = False
-        self._apply_tag_rules(tag_rules)
+        self._apply_tag_rules(tag_rules, info["repository"])
         names = [item["name"] for item in branches]
         self.remote_branches = names
         self.remote_branch_shas = {item["name"]: item["sha"] for item in branches}
         self.repo_info = info
+        self.workflow_name.set(default_workflow_name(info["repository"]))
         self.remote_fresh = not bool(fetch_error)
         self.tags_fresh = bool(_fetch and _fetch.get("tags_fresh"))
         self.base_search.set("")
@@ -613,6 +695,8 @@ class DesktopApp(tk.Tk):
             self.body.delete("1.0", "end")
             self.body.insert("1.0", draft.get("body", ""))
             self.selected_reviewers = list(draft.get("reviewers", []))
+            if not any(login.casefold() == "copilot" for login in self.selected_reviewers):
+                self.selected_reviewers.append("copilot")
             self.special_reviewers = {
                 login for login in self.selected_reviewers
                 if login.casefold() == "copilot"
@@ -621,11 +705,13 @@ class DesktopApp(tk.Tk):
         else:
             self.title_var.set("")
             self.body.delete("1.0", "end")
-            self.selected_reviewers = []
-            self.special_reviewers.clear()
+            self.selected_reviewers = ["copilot"]
+            self.special_reviewers = {"copilot"}
             self.draft_context = None
-        # Saved reviewer choices are only prefills. They become verified after
-        # the current repository-scoped search returns the same login.
+        # Saved reviewer choices are only prefills. Reconnecting clears old
+        # candidates and validation; Create will re-check them read-only.
+        self.reviewers = []
+        self.reviewer_results.delete(0, "end")
         self.verified_reviewers.clear()
         self._render_selected_reviewers()
         self.branch_tag_data = []
@@ -640,7 +726,9 @@ class DesktopApp(tk.Tk):
         if missing_saved_branch:
             self.status.set(self.status.get() + "；上次选择的分支已不可用，请重新选择 / A saved branch is unavailable; select it again")
         if info.get("credential_storage_warning"):
-            self.status.set(self.status.get() + "；Token 未能安全保存，仅本次使用 / Token not saved; session only")
+            hint = info.get("credential_storage_hint", "")
+            self.status.set(self.status.get() + "；Token 未能安全保存，仅本次使用 / Token not saved; session only"
+                            + (f"；{hint}" if hint else ""))
         elif info.get("credential_read_warning"):
             self.status.set(self.status.get() + "；无法读取安全凭据，已使用 Git 凭据 / Secure credentials unavailable; Git credential used")
         self.tag_result.configure(
@@ -759,6 +847,52 @@ class DesktopApp(tk.Tk):
         if not self.busy:
             self.load_branch_tags()
 
+    def _workflow_detail_content_configured(self, _event=None):
+        scrollregion = self.workflow_detail_canvas.bbox("all")
+        if scrollregion is not None:
+            self.workflow_detail_canvas.configure(scrollregion=scrollregion)
+
+    def _workflow_detail_canvas_configured(self, event):
+        self.workflow_detail_canvas.itemconfigure(self._workflow_detail_window, width=event.width)
+        wraplength = max(120, event.width - 48)
+        self._workflow_detail_wraplength = wraplength
+        for label in self._workflow_detail_labels:
+            label.configure(wraplength=wraplength)
+
+    def _workflow_detail_mousewheel(self, event):
+        self.workflow_detail_canvas.yview_scroll(-int(event.delta / 120) * 3, "units")
+        return "break"
+
+    def _clear_workflow_detail(self):
+        for child in self._workflow_detail_content.winfo_children():
+            child.destroy()
+        self._workflow_detail_labels = []
+        self._workflow_detail_content.update_idletasks()
+        self.workflow_detail_canvas.yview_moveto(0)
+
+    def _bind_workflow_detail_scroll(self, widget):
+        widget.bind("<MouseWheel>", self._workflow_detail_mousewheel)
+        widget.bind("<Button-4>", lambda _event: self.workflow_detail_canvas.yview_scroll(-3, "units"))
+        widget.bind("<Button-5>", lambda _event: self.workflow_detail_canvas.yview_scroll(3, "units"))
+
+    def _set_workflow_detail_message(self, message):
+        self._clear_workflow_detail()
+        label = ttk.Label(self._workflow_detail_content, text=message,
+                          wraplength=self._workflow_detail_wraplength, justify="left")
+        label.pack(fill="x", padx=8, pady=8)
+        self._bind_workflow_detail_scroll(label)
+        self._workflow_detail_labels.append(label)
+
+    def _add_workflow_detail_card(self, title, lines):
+        card = ttk.LabelFrame(self._workflow_detail_content, text=title, padding=8)
+        card.pack(fill="x", expand=True, pady=(0, 6))
+        self._bind_workflow_detail_scroll(card)
+        for line in lines:
+            label = ttk.Label(card, text=line, wraplength=self._workflow_detail_wraplength, justify="left")
+            label.pack(fill="x", anchor="w", pady=1)
+            self._bind_workflow_detail_scroll(label)
+            self._workflow_detail_labels.append(label)
+
     def _reset_workflow_view(self):
         self.workflow_loaded = False
         self.workflow_load_pending = False
@@ -766,9 +900,10 @@ class DesktopApp(tk.Tk):
         self.workflow_rows = []
         self.workflow_refreshed_at = ""
         self._workflow_selected_index = None
+        self._pending_workflow_approval_row = None
         self.workflow_show_related.set(False)
         self.workflow_list.delete(*self.workflow_list.get_children())
-        self._set_text(self.workflow_detail, "选择运行查看详情 / Select a run to view details")
+        self._set_workflow_detail_message("选择运行查看详情 / Select a run to view details")
         self.workflow_result.configure(text="打开页面时加载 / Loaded when opened")
 
     def _queue_workflow_load(self):
@@ -776,9 +911,9 @@ class DesktopApp(tk.Tk):
             return
         self.workflow_load_pending = True
         if not self.busy:
-            self.load_workflow_tags(reset=True)
+            self.load_workflow_tags(reset=True, update_status=False)
 
-    def load_workflow_tags(self, *, reset):
+    def load_workflow_tags(self, *, reset, update_status=True):
         if not self.repo_info:
             self.workflow_result.configure(text="先连接仓库 / Connect a repository first")
             return
@@ -789,16 +924,15 @@ class DesktopApp(tk.Tk):
         self.workflow_load_pending = False
         workflow_name = self.workflow_name.get().strip()
         if not workflow_name:
-            repository_name = (self.repo_info["repository"].rsplit("/", 1)[-1].casefold()
-                               if self.repo_info else "")
-            workflow_name = ("build-and-push"
-                             if repository_name in ("example-common-model", "example-common-lib")
-                             else "build-and-deploy")
+            workflow_name = default_workflow_name(self.repo_info["repository"])
             self.workflow_name.set(workflow_name)
         self._run_async("读取 Workflow Tag 和部署状态… / Loading workflow tags and deployments…",
                         lambda: self.backend.list_workflow_tag_runs(reset=reset, workflow_name=workflow_name),
-                        lambda result: self._workflow_tags_loaded(result, reset=reset),
-                        on_error=self._workflow_load_failed)
+                        lambda result: self._workflow_tags_loaded(result, reset=reset,
+                                                                   update_status=update_status),
+                        on_error=lambda error: self._workflow_load_failed(
+                            error, update_status=update_status),
+                        update_status=update_status)
 
     @staticmethod
     def _workflow_job_groups(run):
@@ -847,16 +981,19 @@ class DesktopApp(tk.Tk):
         except (ValueError, AttributeError, OSError):
             return value or "—"
 
-    def _workflow_tags_loaded(self, result, *, reset):
+    def _workflow_tags_loaded(self, result, *, reset, update_status=True):
         self.workflow_load_pending = False
         rows = result.get("runs", [])
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            self._workflow_load_failed(DesktopBackendError("workflow_invalid", "Invalid workflow data returned by backend."))
+            self._workflow_load_failed(
+                DesktopBackendError("workflow_invalid", "Invalid workflow data returned by backend."),
+                update_status=update_status)
             return
         if reset:
             self.workflow_rows = []
             self.workflow_list.delete(*self.workflow_list.get_children())
             self._workflow_selected_index = None
+            self._pending_workflow_approval_row = None
             self.workflow_show_related.set(False)
             self.workflow_refreshed_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
         self.workflow_loaded = True
@@ -865,18 +1002,19 @@ class DesktopApp(tk.Tk):
             index = len(self.workflow_rows)
             self.workflow_rows.append(row)
             groups = self._workflow_job_groups(row)
-            branches = row.get("branches") or {}
-            branch_text = self._workflow_branch_summary(branches)
             state = row.get("status", "") or "unknown"
             if row.get("conclusion"):
                 state += " / " + row["conclusion"]
-            unavailable = "读取失败" if row.get("jobs_error") else "—"
+            unavailable = "读取失败 / unavailable" if row.get("jobs_error") else "—"
+            environment_parts = []
+            for key, marker in (("success", "✓"), ("pending", "◷"), ("failed", "✕"), ("other", "·")):
+                if groups[key]:
+                    environment_parts.append(f"{marker}{len(groups[key])}")
+            environment_text = " · ".join(environment_parts) or unavailable
             values = (
                 state,
-                self._workflow_compact([name for name, _ in groups["success"]]) or unavailable,
-                self._workflow_compact([name for name, _ in groups["pending"]]) or unavailable,
-                self._workflow_compact([name for name, _ in groups["failed"]]) or unavailable,
-                branch_text, self._workflow_local_time(row.get("created_at")),
+                environment_text,
+                self._workflow_local_time(row.get("created_at")),
                 f"#{row.get('run_number', '')} / {row.get('run_attempt', 1)}",
             )
             self.workflow_list.insert("", "end", iid=str(index), text=row.get("tag", ""), values=values,
@@ -885,7 +1023,7 @@ class DesktopApp(tk.Tk):
             self.workflow_list.selection_set("0")
             self._workflow_selected()
         elif reset:
-            self._set_text(self.workflow_detail, "没有可显示的 Tag 运行记录 / No matching tag runs")
+            self._set_workflow_detail_message("没有可显示的 Tag 运行记录 / No matching tag runs")
         summary = (f"{self.workflow_name.get().strip()} · 首批刷新完成：{self.workflow_refreshed_at or '—'}；"
                    f"已显示 {len(self.workflow_rows)} 个 Tag。"
                    "状态不会自动更新，请点击刷新；按运行创建时间，每个 Tag 取最新一次。"
@@ -902,13 +1040,15 @@ class DesktopApp(tk.Tk):
         if result.get("warning"):
             summary += " 部分历史加载失败，可继续重试。"
         self.workflow_result.configure(text=summary)
-        self.status.set("Workflow 数据已加载 / Workflow data loaded")
+        if update_status:
+            self.status.set("Workflow 数据已加载 / Workflow data loaded")
         self._update_controls()
 
-    def _workflow_load_failed(self, error):
+    def _workflow_load_failed(self, error, *, update_status=True):
         self.workflow_load_pending = False
         self.workflow_result.configure(text="Workflow 加载失败；已有数据显示可能已过时 / Load failed; displayed data may be stale")
-        self.status.set(error.message)
+        if update_status:
+            self.status.set(error.message)
         self._update_controls()
 
     def _workflow_selected(self, _event=None):
@@ -919,48 +1059,140 @@ class DesktopApp(tk.Tk):
         except (ValueError, IndexError):
             row, index = None, -1
         if row is None:
-            self._set_text(self.workflow_detail, "选择运行查看详情 / Select a run to view details")
+            self._set_workflow_detail_message("选择运行查看详情 / Select a run to view details")
             self._update_controls()
             return
         if self._workflow_selected_index != index:
             self.workflow_show_related.set(False)
             self._workflow_selected_index = index
-        groups = self._workflow_job_groups(row)
-        lines = [f"Tag / ref: {row.get('tag', '')}",
-                 f"Workflow: {row.get('status', '')} / {row.get('conclusion') or '—'}",
-                 f"Run: #{row.get('run_number', '')} · attempt {row.get('run_attempt', 1)} · "
-                 f"{self._workflow_local_time(row.get('created_at'))}",
-                 f"Actor: {row.get('actor') or '—'}", ""]
-        if row.get("jobs_error"):
-            lines.append("部署环境未能读取 / Deployment jobs unavailable")
+
+        self._clear_workflow_detail()
+        self._add_workflow_detail_card("运行摘要与触发者 / Run summary & trigger actor", [
+            f"Tag / ref: {row.get('tag') or '—'}",
+            f"Workflow 状态 / Workflow status: {row.get('status') or 'unknown'} / {row.get('conclusion') or '—'}",
+            f"运行编号 / Run: #{row.get('run_number') or '—'} · 尝试 / attempt {row.get('run_attempt', 1)} · "
+            f"创建时间 / Created: {self._workflow_local_time(row.get('created_at'))}",
+            f"触发者 / Run actor: {row.get('actor') or '—'}",
+            "触发者是启动运行的账号，不代表审批人或部署执行者。 / The actor triggered this run; it is not an approver or deployment executor.",
+        ])
+
+        approval_state = row.get("approval_state", "not_loaded")
+        approval_lines = []
+        if approval_state in ("not_loaded", "loading"):
+            approval_lines.append("读取中 / Loading…")
+        elif approval_state == "unavailable":
+            approval_lines.append("审批记录不可用，无法确认审批人 / Review history unavailable")
         else:
-            if not row.get("jobs"):
-                lines.append("没有检测到部署 Job（可能尚未运行或 Job 名称不同） / No deploy jobs detected")
-            for key, title in (("success", "部署 Job 成功"), ("pending", "等待 / 运行"),
-                               ("failed", "失败 / 取消"), ("other", "跳过 / 其他")):
+            approvals = row.get("approvals", {})
+            records = approvals.get("records", [])
+            if not records:
+                approval_lines.append("未找到审批记录 / No review records found")
+            for record in records:
+                state = {"approved": "已批准", "rejected": "已拒绝", "pending": "待审批"}.get(record["state"], record["state"])
+                approval_lines.append(
+                    f"{record['environment']} · {state} / {record['state']}: @{record['user']}")
+            if approvals.get("truncated"):
+                approval_lines.append("审批记录已截断 / Review history truncated")
+        approval_lines.append(
+            "记录按 Workflow 运行返回，可能包含其他重跑尝试；审批人不等同于实际执行者。"
+            " / History is returned for the workflow run and may include other attempts; approvers are not deployment executors.")
+        self._add_workflow_detail_card("环境审批 / Environment approvals", approval_lines)
+
+        groups = self._workflow_job_groups(row)
+        job_lines = []
+        if row.get("jobs_error"):
+            job_lines.append("部署 Job 未能读取 / Deployment jobs unavailable")
+        elif not row.get("jobs"):
+            job_lines.append("没有检测到部署 Job（可能尚未运行或 Job 名称不同） / No deploy jobs detected (not run yet or job names differ)")
+        else:
+            for key, title in (("success", "成功 / Succeeded"), ("pending", "等待或运行 / Waiting or running"),
+                               ("failed", "失败或取消 / Failed or cancelled"), ("other", "跳过或其他 / Skipped or other")):
                 items = groups[key]
-                lines.append(title + ": " + (", ".join(f"{name} ({state})" for name, state in items) or "—"))
+                job_lines.append(title + ": " + (", ".join(f"{name} ({state})" for name, state in items) or "—"))
+        job_lines.append(
+            "✓ 表示该次 Job 的 Argo 同步及健康检查步骤成功；同步未确认不代表失败。"
+            "Job 成功不保证环境当前仍运行该版本。 / ✓ means this job's Argo sync and health checks succeeded; unconfirmed sync is not a failure, and job success does not prove the environment still runs this version.")
+        self._add_workflow_detail_card("部署 Job / Deployment jobs", job_lines)
+
         branches = row.get("branches") or {}
-        lines.append("")
+        branch_lines = []
         if not branches.get("available"):
-            lines.append("关联分支不可用（可能未 Fetch 到该提交） / Branch association unavailable")
+            branch_lines.append("关联分支不可用（可能未 Fetch 到该提交） / Branch association unavailable (commit may not be fetched)")
         else:
             exact = branches.get("exact", [])
-            lines.append("已 Fetch 分支头匹配: " + (", ".join("origin/" + name for name in exact) or "—"))
-            if branches.get("exact_count", 0) > len(exact):
-                lines.append(f"[分支头匹配列表截断，共 {branches['exact_count']} 个]")
+            exact_count = branches.get("exact_count", len(exact))
+            branch_lines.append(f"已 Fetch 的分支头匹配（{exact_count}） / Fetched branch-tip matches ({exact_count}): "
+                                + (", ".join("origin/" + name for name in exact) or "—"))
+            if exact_count > len(exact):
+                branch_lines.append(f"分支头匹配列表已截断，共 {exact_count} 个 / Tip match list truncated ({exact_count} total)")
             related = branches.get("related", [])
             count = branches.get("related_count", 0)
             if self.workflow_show_related.get() or not exact:
-                lines.append("其他关联分支: " + (", ".join("origin/" + name for name in related) or "—"))
+                branch_lines.append(f"其他关联分支（关联 {count}） / Other associated branches ({count}): "
+                                    + (", ".join("origin/" + name for name in related) or "—"))
                 if count > len(related):
-                    lines.append(f"[关联分支列表截断，共 {count} 个]")
+                    branch_lines.append(f"关联分支列表已截断，共 {count} 个 / Association list truncated ({count} total)")
             else:
-                lines.append(f"其他关联分支: {count} 个（可展开）")
-        lines.append("\n✓ 表示该次 Job 的 Argo 同步及健康检查步骤成功；同步未确认不代表失败。"
-                     "关联分支不代表 Tag 创建来源；Job 成功不保证环境当前仍运行该版本。")
-        self._set_text(self.workflow_detail, "\n".join(lines))
+                branch_lines.append(f"其他关联分支（关联 {count}） / Other associated branches ({count})（可展开 / expand to view）")
+        branch_lines.append("关联分支不代表 Tag 创建来源。 / Branch associations do not prove where the tag was created.")
+        self._add_workflow_detail_card("分支关联 / Branch associations", branch_lines)
+
         self._update_controls()
+        if approval_state == "not_loaded":
+            self._queue_workflow_approvals(row)
+
+    def _queue_workflow_approvals(self, row):
+        run_id = row.get("id")
+        if type(run_id) is not int or run_id <= 0 or not self.repo_info:
+            row["approval_state"] = "unavailable"
+            self._workflow_selected()
+            return
+        if self.busy:
+            self._pending_workflow_approval_row = row
+            return
+        self._pending_workflow_approval_row = None
+        row["approval_state"] = "loading"
+        repository = self.repo_info["repository"]
+
+        def still_current():
+            return (self.repo_info and self.repo_info.get("repository") == repository
+                    and any(item is row for item in self.workflow_rows))
+
+        def rerender_if_selected():
+            selection = self.workflow_list.selection()
+            try:
+                current = self.workflow_rows[int(selection[0])] if selection else None
+            except (ValueError, IndexError):
+                current = None
+            if current is row:
+                self._workflow_selected()
+
+        def loaded(result):
+            if not still_current():
+                return
+            records = result.get("records") if isinstance(result, dict) else None
+            valid = (isinstance(records, list) and len(records) <= 500
+                     and all(isinstance(item, dict) and isinstance(item.get("environment"), str)
+                             and item.get("state") in ("approved", "rejected", "pending")
+                             and isinstance(item.get("user"), str) for item in records))
+            if not valid:
+                row["approval_state"] = "unavailable"
+                self.status.set("审批记录响应无效 / Invalid environment review history")
+            else:
+                row["approval_state"] = "loaded"
+                row["approvals"] = result
+                self.status.set("环境审批记录已读取 / Environment review history loaded")
+            rerender_if_selected()
+
+        def failed(error):
+            if not still_current():
+                return
+            row["approval_state"] = "unavailable"
+            self.status.set(error.message)
+            rerender_if_selected()
+
+        self._run_async("读取环境审批记录… / Loading environment review history…",
+                        lambda: self.backend.workflow_run_approvals(run_id), loaded, on_error=failed)
 
     def _open_workflow_run(self):
         selected = self.workflow_list.selection()
@@ -1044,7 +1276,8 @@ class DesktopApp(tk.Tk):
                     shown_tags = matching_tags[:4] + [tip_tags[0]]
                 (exact if tip_match else related).append((branch, shown_tags, tip_match))
             else:
-                if not tags and (not branch_query or self._tag_branch_default_active):
+                pom_branch = bool(self.repo_info and uses_pom_tag_suggestion(self.repo_info.get("repository"), name))
+                if not tags and (not branch_query or self._tag_branch_default_active) and not pom_branch:
                     continue
                 exact.append((branch, tags[:5], False))
         visible = exact + (related if tag_query and self.tag_show_related.get() else [])
@@ -1107,7 +1340,6 @@ class DesktopApp(tk.Tk):
         dialog = tk.Toplevel(self)
         dialog.title("创建远端 Tag / Create remote tag")
         dialog.transient(self)
-        dialog.grab_set()
         dialog.geometry("600x280")
         frame = ttk.Frame(dialog, padding=12)
         frame.pack(fill="both", expand=True)
@@ -1124,9 +1356,11 @@ class DesktopApp(tk.Tk):
         bar = ttk.Frame(frame)
         bar.grid(row=4, column=0, sticky="e", pady=(16, 0))
         ttk.Button(bar, text="取消 / Cancel", command=dialog.destroy).pack(side="right", padx=4)
-        create_button = ttk.Button(bar, text="确认创建远端 Tag / Create remote tag", state="disabled")
+        create_button = ttk.Button(bar, text="确认创建远端 Tag / Create remote tag",
+                                   state="disabled", style="Accent.TButton")
         create_button.pack(side="right", padx=4)
-        pending = {"suggestion": branch in self.tag_suggestion_branches}
+        pom_suggestion = uses_pom_tag_suggestion(self.repo_info["repository"], branch)
+        pending = {"suggestion": pom_suggestion or branch in self.tag_suggestion_branches}
 
         def update_create_button(*_args):
             if dialog.winfo_exists():
@@ -1141,14 +1375,26 @@ class DesktopApp(tk.Tk):
                 "检查远端 Tag 重名并创建… / Checking for a remote tag name conflict…",
                 lambda: self.backend.create_remote_tag(branch, name, confirmed=True),
                 self._tag_created,
+                on_error=self._tag_create_failed,
             )
 
         create_button.configure(command=confirm)
         tag_name.trace_add("write", update_create_button)
-        name_entry.focus_set()
+
+        def activate_dialog(event):
+            if event.widget is dialog:
+                try:
+                    dialog.grab_set()
+                    name_entry.focus_set()
+                except tk.TclError:
+                    self.status.set("无法锁定 Tag 窗口；可继续编辑或取消 / Could not make the tag dialog modal")
+
+        dialog.bind("<Map>", activate_dialog, add="+")
 
         if pending["suggestion"]:
-            suggestion_status.configure(text="正在读取整个远端仓库的 Tag… / Checking all origin tags…")
+            suggestion_status.configure(text=("正在读取所选分支的 pom.xml… / Reading the selected branch's pom.xml…"
+                                              if pom_suggestion else
+                                              "正在读取整个远端仓库的 Tag… / Checking all origin tags…"))
 
             def suggestion_loaded(result):
                 pending["suggestion"] = False
@@ -1158,8 +1404,13 @@ class DesktopApp(tk.Tk):
                 if suggestion:
                     if not tag_name.get().strip():
                         tag_name.set(suggestion)
-                    suggestion_status.configure(
-                        text="已按远端最新版本建议；创建前仍会检查重名 / Suggested from origin; duplicates are checked before creation")
+                    if result.get("source") == "pom":
+                        message = "默认值来自所选分支的 pom.xml；创建前仍会检查重名 / Suggested from pom.xml; duplicates are checked"
+                    elif result.get("source") == "cached_tags":
+                        message = "按上次同步的远端 Tag 建议；创建前会检查重名 / Suggested from last fetched tags; duplicates are checked"
+                    else:
+                        message = "已按远端版本建议；创建前仍会检查重名 / Suggested from origin; duplicates are checked before creation"
+                    suggestion_status.configure(text=message)
                 else:
                     suggestion_status.configure(
                         text="远端没有同格式 Tag，请手动输入 / No matching origin tags; enter a name manually")
@@ -1169,11 +1420,15 @@ class DesktopApp(tk.Tk):
                 pending["suggestion"] = False
                 if not dialog.winfo_exists():
                     return
-                suggestion_status.configure(text="无法读取远端版本，请手动输入 / Could not check origin versions; enter a name manually")
+                suggestion_status.configure(text=(
+                    "无法读取 pom.xml 版本，请手动输入 / Could not read pom.xml version; enter a name manually"
+                    if pom_suggestion else
+                    "无法读取远端版本，请手动输入 / Could not check origin versions; enter a name manually"))
                 self.status.set(error.message)
                 update_create_button()
 
-            self._run_async("读取远端 Tag 版本… / Checking origin tag versions…",
+            self._run_async(("读取分支 pom.xml 版本… / Reading branch pom.xml version…" if pom_suggestion else
+                             "读取远端 Tag 版本… / Checking origin tag versions…"),
                             lambda: self.backend.suggest_tag_name(branch), suggestion_loaded,
                             on_error=suggestion_failed)
 
@@ -1185,6 +1440,22 @@ class DesktopApp(tk.Tk):
                  "Remote tag created at the selected branch tip")
         self._update_controls()
         self.load_branch_tags()
+
+    def _tag_create_failed(self, error):
+        if error.code in ("branch_changed", "branch_unverified"):
+            self.remote_fresh = False
+        if error.code in ("tag_exists", "github_write_uncertain"):
+            self.tags_fresh = False
+        self.tag_result.configure(
+            text=f"远端 Tag 创建未成功：{error.message} / Remote Tag creation was not confirmed.")
+        self.status.set(error.message)
+        self._update_controls()
+        messagebox.showerror(
+            "远端 Tag 创建失败 / Remote Tag creation failed",
+            error.message + ("\n请先到 GitHub 核实 Tag 是否已创建，再决定是否重试。"
+                             if error.code == "github_write_uncertain" else ""),
+            parent=self,
+        )
 
     def _branch_selection_changed(self, _event=None):
         self._invalidate_selection()
@@ -1244,8 +1515,9 @@ class DesktopApp(tk.Tk):
     def _compared(self, result):
         context = (self.repo_info["repository"], result.get("base"), result.get("source"))
         if self.draft_context != context:
-            self.selected_reviewers = []
-            self.special_reviewers.clear()
+            self.selected_reviewers = [login for login in self.selected_reviewers
+                                       if login.casefold() == "copilot"]
+            self.special_reviewers = set(self.selected_reviewers)
         self.verified_reviewers.clear()
         self._render_selected_reviewers()
         self.comparison = result
@@ -1348,11 +1620,21 @@ class DesktopApp(tk.Tk):
 
     def _render_activity(self, result):
         records = result.get("records", []) if isinstance(result, dict) else []
-        lines = [f"{item.get('time', '')} · {item.get('stage', '')} · "
-                 f"{item.get('outcome', '')} · {item.get('detail', '')}"
-                 for item in records]
-        self._set_text(self.activity_view, "\n".join(lines) or "No activity yet / 暂无运行记录")
-        self.activity_view.see("end")
+        self.activity_view.delete(*self.activity_view.get_children())
+        if not records:
+            self.activity_view.insert("", "end", iid="empty", values=(
+                "—", "—", "—", "No activity yet / 暂无运行记录"))
+            return
+        for index, item in enumerate(records):
+            outcome = item.get("outcome", "unknown")
+            tag = outcome if outcome in ("ok", "warning", "error", "started", "skipped") else ""
+            self.activity_view.insert(
+                "", "end", iid=str(index),
+                values=(item.get("time", ""), item.get("stage", ""), outcome,
+                        item.get("detail", "")), tags=(tag,) if tag else ())
+        rows = self.activity_view.get_children()
+        if rows:
+            self.activity_view.see(rows[-1])
 
     @staticmethod
     def _set_text(widget, value):
@@ -1444,7 +1726,8 @@ class DesktopApp(tk.Tk):
             item["login"] for item in self.reviewers if item.get("kind") == "copilot")
         returned = {item["login"].casefold(): item["login"] for item in self.reviewers}
         canonical = []
-        self.verified_reviewers.clear()
+        # Searches are additive within the current comparison; only a new
+        # comparison/repository connection invalidates prior validation.
         for login in self.selected_reviewers:
             match = returned.get(login.casefold())
             if match:
@@ -1494,6 +1777,8 @@ class DesktopApp(tk.Tk):
             if login in self.special_reviewers:
                 label = "GitHub Copilot code review / Copilot 代码审查"
                 marker = " · 特殊 reviewer / special reviewer"
+                if login not in self.verified_reviewers:
+                    marker += " · 未验证 / unverified"
             else:
                 label = login
                 marker = "" if login in self.verified_reviewers else " · 未验证 / unverified"
@@ -1536,7 +1821,87 @@ class DesktopApp(tk.Tk):
             self.status.set("可核对标题和正文后创建 / Review the title and description before creating")
         self._update_controls()
 
+    def _pr_create_context(self):
+        comparison = self.comparison or {}
+        return (
+            self.repo_info.get("repository") if self.repo_info else None,
+            self._selected_remote_branch(self.base),
+            self._selected_remote_branch(self.source),
+            comparison.get("base_sha"), comparison.get("source_sha"),
+            tuple(self.selected_reviewers),
+        )
+
     def confirm_create(self):
+        if not self._can_start_create():
+            return
+        unverified = [login for login in self.selected_reviewers if login not in self.verified_reviewers]
+        if unverified:
+            context = self._pr_create_context()
+            selected = list(unverified)
+            special = set(self.special_reviewers)
+
+            def verify_selected_reviewers():
+                verified = []
+                for login in selected:
+                    query = "copilot" if "copilot" in login.casefold() or login in special else login
+                    result = self.backend.search_reviewers(query)
+                    candidate = next((item for item in result.get("reviewers", [])
+                                      if item.get("login", "").casefold() == login.casefold()), None)
+                    if candidate is None:
+                        raise DesktopBackendError(
+                            "reviewer_validation_failed",
+                            "A selected reviewer is no longer assignable; remove it or choose a current candidate.",
+                        )
+                    verified.append(candidate)
+                return {"context": context, "reviewers": verified}
+
+            self._run_async(
+                "正在验证所选审核人… / Verifying selected reviewers…",
+                verify_selected_reviewers,
+                self._reviewers_verified_before_create,
+                on_error=self._pr_create_failed,
+            )
+            return
+        self._show_create_confirmation()
+
+    def _reviewers_verified_before_create(self, result):
+        if result.get("context") != self._pr_create_context():
+            error = DesktopBackendError(
+                "reviewer_validation_stale", "Branch or reviewer selection changed; verify again.")
+            self._pr_create_failed(error)
+            return
+        canonical = {}
+        for candidate in result.get("reviewers", []):
+            login = candidate["login"]
+            canonical[login.casefold()] = login
+            self.verified_reviewers.add(login)
+            if candidate.get("kind") == "copilot":
+                self.special_reviewers.add(login)
+        self.selected_reviewers = [canonical.get(login.casefold(), login)
+                                   for login in self.selected_reviewers]
+        self._render_selected_reviewers()
+        self._update_controls()
+        if self._can_create():
+            self.status.set("审核人已验证；请在复核窗口确认 / Reviewers verified; confirm in the review dialog")
+            self._show_create_confirmation()
+        else:
+            self.status.set(self._create_disabled_reason())
+
+    def _pr_create_failed(self, error):
+        self.pr_result.configure(
+            text=f"PR 创建失败：{error.message} / Pull request failed: {error.message}")
+        self.status.set(error.message)
+        if error.code.startswith("github_") or error.code == "github_operation_timeout":
+            self.inspection = None
+        self._update_controls()
+        messagebox.showerror(
+            "PR 创建失败 / Pull request failed",
+            error.message + ("\n请先到 GitHub 核实 PR 是否已创建，再检查或重试。"
+                             if error.code == "github_write_uncertain" else ""),
+            parent=self,
+        )
+
+    def _show_create_confirmation(self):
         if not self._can_create():
             return
         base, source = self._selected_remote_branch(self.base), self._selected_remote_branch(self.source)
@@ -1571,9 +1936,11 @@ class DesktopApp(tk.Tk):
                 "向 GitHub 提交一次 PR 创建请求… / Submitting one PR create request…",
                 lambda: self.backend.create(base, source, title, body, reviewers, confirmed=True),
                 self._created,
+                on_error=self._pr_create_failed,
             )
 
-        ttk.Button(bar, text="确认并创建 / Confirm and create", command=confirm).pack(side="right", padx=4)
+        ttk.Button(bar, text="确认并创建 / Confirm and create", command=confirm,
+                   style="Accent.TButton").pack(side="right", padx=4)
 
     def _created(self, result):
         if result.get("created"):
@@ -1640,10 +2007,7 @@ class DesktopApp(tk.Tk):
         self.tag_search.set("")
         self.tag_branch_search.set("")
         self.tag_suggestion_branches.clear()
-        repository_name = (self.repo_info["repository"].rsplit("/", 1)[-1].casefold()
-                           if self.repo_info else "")
-        self.workflow_name.set("build-and-push" if repository_name in (
-            "example-common-model", "example-common-lib") else "build-and-deploy")
+        self.workflow_name.set("")
         self._tag_branch_default_active = True
         self.tag_list.delete("all")
         self.tag_result.configure(text="")
@@ -1694,13 +2058,79 @@ class DesktopApp(tk.Tk):
         value = variable.get()
         return value[len("origin/"):] if value.startswith("origin/") else ""
 
-    def _can_create(self):
+    def _initialize_workflow_sash(self, _event=None):
+        if self._workflow_sash_initialized:
+            return
+        width = self.workflow_panes.winfo_width()
+        if width < 240:
+            return
+        try:
+            self.workflow_panes.sashpos(0, int(width * 0.58))
+            self._workflow_sash_initialized = True
+        except tk.TclError:
+            pass
+
+    def _initialize_commit_sash(self, _event=None):
+        if self._commit_sash_initialized:
+            return
+        height = self.commit_panes.winfo_height()
+        if height < 80:
+            return
+        try:
+            self.commit_panes.sashpos(0, int(height * 0.55))
+            self._commit_sash_initialized = True
+        except tk.TclError:
+            pass
+
+    def _pr_content_configured(self, _event=None):
+        try:
+            self.pr_canvas.configure(scrollregion=self.pr_canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    def _pr_canvas_configured(self, event):
+        try:
+            self.pr_canvas.itemconfigure(self._pr_canvas_window, width=event.width)
+        except tk.TclError:
+            pass
+
+    def _pr_mousewheel(self, event):
+        self.pr_canvas.yview_scroll(-int(event.delta / 120) * 3, "units")
+        return "break"
+
+    def _can_start_create(self):
         return bool(self.repo_info and self.comparison and self.comparison.get("complete")
                     and isinstance(self.comparison.get("ahead_by"), int)
                     and self.comparison["ahead_by"] > 0 and self.inspection
                     and not self.inspection.get("exists") and self.title_var.get().strip()
-                    and all(login in self.verified_reviewers for login in self.selected_reviewers)
                     and not self.busy)
+
+    def _can_create(self):
+        return bool(self._can_start_create()
+                    and all(login in self.verified_reviewers for login in self.selected_reviewers))
+
+    def _create_disabled_reason(self):
+        if self.busy:
+            return "正在执行其他操作，请稍候 / Another operation is in progress; wait for it to finish."
+        if not self.repo_info:
+            return "请先连接仓库 / Connect a repository first."
+        if not self.comparison:
+            return "请先比较 Base 和 Source / Compare Base and Source first."
+        if not self.comparison.get("complete"):
+            return "比较结果不完整，暂不能创建 PR / Comparison is incomplete; PR creation is disabled."
+        ahead_by = self.comparison.get("ahead_by")
+        if not isinstance(ahead_by, int) or ahead_by <= 0:
+            return "Source 没有领先提交 / Source has no commits ahead of Base."
+        if not self.inspection:
+            return "请先检查是否已有开放 PR / Inspect for an existing open PR first."
+        if self.inspection.get("exists"):
+            return "已有匹配的开放 PR，不能重复创建 / A matching open PR already exists."
+        if not self.title_var.get().strip():
+            return "请填写 PR 标题 / Enter a PR title."
+        if any(login not in self.verified_reviewers for login in self.selected_reviewers):
+            return ("点击创建按钮后会自动验证审核人 / Click Create to verify selected reviewers, "
+                    "then review the confirmation.")
+        return "条件已满足；仍须在确认窗口检查并确认 / Ready; review and confirm before creating."
 
     def _update_controls(self):
         state = "disabled" if self.busy else "normal"
@@ -1747,13 +2177,16 @@ class DesktopApp(tk.Tk):
             and (selected_row.get("branches") or {}).get("related_count", 0) else "disabled")
         can_inspect = bool(self.comparison and self.comparison.get("complete") and not self.busy)
         self.inspect_button.configure(state="normal" if can_inspect else "disabled")
-        self.create_button.configure(state="normal" if self._can_create() else "disabled")
+        can_start_create = self._can_start_create()
+        self.create_button.configure(state="normal" if can_start_create else "disabled")
+        self.create_hint.configure(text=self._create_disabled_reason())
 
-    def _run_async(self, message, operation, callback, *, on_error=None):
+    def _run_async(self, message, operation, callback, *, on_error=None, update_status=True):
         if self.busy:
             return
         self.busy = True
-        self.status.set(message)
+        if update_status:
+            self.status.set(message)
         self._update_controls()
 
         def worker():
@@ -1796,7 +2229,16 @@ class DesktopApp(tk.Tk):
             self.load_branch_tags()
         if (not self.busy and self.workflow_load_pending
                 and self.notebook.select() == str(self.workflow_tab)):
-            self.load_workflow_tags(reset=True)
+            self.load_workflow_tags(reset=True, update_status=False)
+        if not self.busy and self._pending_workflow_approval_row is not None:
+            row, self._pending_workflow_approval_row = self._pending_workflow_approval_row, None
+            selection = self.workflow_list.selection()
+            try:
+                current = self.workflow_rows[int(selection[0])] if selection else None
+            except (ValueError, IndexError):
+                current = None
+            if current is row and row.get("approval_state", "not_loaded") == "not_loaded":
+                self._queue_workflow_approvals(row)
         try:
             self._drain_after_id = self.after(80, self._drain_events)
         except tk.TclError:

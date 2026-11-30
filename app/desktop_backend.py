@@ -16,9 +16,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+import xml.etree.ElementTree as ET
 
 import github_api
 import preferences_store
+import repository_credentials
 
 
 class DesktopBackendError(Exception):
@@ -40,6 +42,17 @@ _GIT_ENV_TO_REMOVE = (
     "GIT_ASKPASS", "SSH_ASKPASS", "GIT_TRACE", "GIT_TRACE_SETUP",
     "GIT_TRACE_PACKET", "GIT_TRACE_CURL", "GIT_CURL_VERBOSE",
 )
+
+
+def default_workflow_name(repository):
+    """Choose the workflow file for the connected GitHub repository."""
+    name = repository.rsplit("/", 1)[-1].casefold() if isinstance(repository, str) else ""
+    return "build-and-push.yaml" if name in ("example-common-model", "example-common-lib") else "build-and-deploy.yaml"
+
+
+def uses_pom_tag_suggestion(repository, branch):
+    name = repository.rsplit("/", 1)[-1].casefold() if isinstance(repository, str) else ""
+    return name in ("example-common-model", "example-common-lib") and branch == "env_d1_2b4"
 
 
 def _repository_from_remote(remote):
@@ -168,6 +181,7 @@ class DesktopBackend:
         self.branches = []
         self.fetched = False
         self.tags_fresh = False
+        self._remote_tag_names = None
         self.comparison = None
         self.inspection = None
         self.reviewer_candidates = set()
@@ -201,6 +215,7 @@ class DesktopBackend:
         self.branches = []
         self.fetched = False
         self.tags_fresh = False
+        self._remote_tag_names = None
         self.comparison = None
         self.inspection = None
         self.reviewer_candidates.clear()
@@ -267,6 +282,27 @@ class DesktopBackend:
         }
         self._record("connect", "ok", "GitHub identity and selected repository verified.")
         return {**self.repository_info, "login": login, "current_branch": current_branch}
+
+    def connect_saved_repository(self, path, *, expected_repository=None):
+        identity = self.describe_repository(path)["repository"]
+        if expected_repository is not None and identity.casefold() != expected_repository.casefold():
+            raise DesktopBackendError("repository_changed", "Repository origin changed; reconnect before using the saved token.")
+        try:
+            token = repository_credentials.read(identity)
+        except repository_credentials.CredentialStorageError as error:
+            raise DesktopBackendError("credential_store_unavailable", str(error)) from None
+        if not token:
+            return None
+        return self.connect_repository(path, token=token, expected_repository=identity)
+
+    def save_repository_credential(self):
+        if not self.repository or not self.token or not self.login or not self.manual_token:
+            raise DesktopBackendError("github_auth_required", "Verify a repository token before saving it.")
+        try:
+            repository_credentials.save(self.repository, self.token)
+        except repository_credentials.CredentialStorageError as error:
+            raise DesktopBackendError("credential_store_unavailable", str(error)) from None
+        return {"saved": True}
 
     def _api(self):
         if not self.token or not self.login or not self.repository:
@@ -362,6 +398,7 @@ class DesktopBackend:
         self._record("fetch", "started", f"Repository {self.repository}: fetching origin remote branches.")
         self.fetched = False
         self.tags_fresh = False
+        self._remote_tag_names = None
         self.workflow_state = None
         try:
             before = self._remote_ref_map()
@@ -389,6 +426,8 @@ class DesktopBackend:
     def fetch_remote_tags(self):
         if not self.repository_path or not self.repository or not self.fetched:
             raise DesktopBackendError("fetch_required", "Fetch remote branches before loading tags.")
+        self.tags_fresh = False
+        self._remote_tag_names = None
         before_tags = self._tag_ref_map("refs/remotes/origin-tags")
         try:
             # Keep remote tags in an application-owned remote-tracking namespace.
@@ -396,6 +435,7 @@ class DesktopBackend:
             self._fetch_output("fetch", "--no-recurse-submodules", "--no-tags", "--prune", "origin",
                                "+refs/tags/*:refs/remotes/origin-tags/*", timeout=180)
             after_tags = self._tag_ref_map("refs/remotes/origin-tags")
+            self._remote_tag_names = frozenset(after_tags)
             self.tags_fresh = True
             new_tags = set(after_tags) - set(before_tags)
             updated_tags = {name for name in set(after_tags) & set(before_tags)
@@ -534,21 +574,18 @@ class DesktopBackend:
         api = self._api()
         if isinstance(workflow_name, str) and workflow_name.strip():
             requested = workflow_name.strip()[:100]
-        elif self.repository:
-            repository_name = self.repository.rsplit("/", 1)[-1].casefold()
-            requested = ("build-and-push" if repository_name in ("example-common-model", "example-common-lib")
-                         else "build-and-deploy")
         else:
-            requested = "build-and-deploy"
+            requested = default_workflow_name(self.repository)
         workflow_name = requested
         if reset or self.workflow_state is None:
             self.workflow_state = None
             state = {"workflow_name": workflow_name,
                      "tags": self._origin_tag_targets(), "next_page": 1,
-                     "pending": [], "seen": set(), "scan_limited": False}
+                     "pending": [], "seen": set(), "run_ids": set(), "scan_limited": False}
         else:
             previous = self.workflow_state
-            state = {**previous, "pending": list(previous["pending"]), "seen": set(previous["seen"])}
+            state = {**previous, "pending": list(previous["pending"]), "seen": set(previous["seen"]),
+                     "run_ids": set(previous["run_ids"])}
         candidates = []
         warning = ""
         while len(candidates) < 20:
@@ -596,32 +633,79 @@ class DesktopBackend:
             if error and error.code == "github_auth_failed":
                 self._raise_api_error(error)
         rows = [row for row, _error in results]
+        state["run_ids"].update(row["id"] for row in rows if type(row.get("id")) is int and row["id"] > 0)
         self.workflow_state = state
         self._record("workflow/list", "ok" if not warning else "incomplete",
                      f"Loaded {len(rows)} latest tag-matching workflow runs.")
         return {"runs": rows, "has_more": bool(state["pending"] or state["next_page"]),
                 "scan_limited": state["scan_limited"], "warning": warning}
 
+    def workflow_run_approvals(self, run_id):
+        if (type(run_id) is not int or run_id <= 0 or not self.workflow_state
+                or run_id not in self.workflow_state.get("run_ids", set())):
+            raise DesktopBackendError("workflow_unverified", "Select a run from the current workflow results.")
+        try:
+            result = self._api().workflow_run_approvals(self.repository, run_id)
+        except github_api.APIError as error:
+            self._raise_api_error(error)
+        self._record("workflow/approvals", "ok", "Read environment review history for the selected run.")
+        return result
+
+    def _pom_tag_suggestion(self, sha):
+        message = "Could not read a valid project version from the selected branch's root pom.xml; enter a tag manually."
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+            raise DesktopBackendError("tag_suggestion_unavailable", message)
+        ref = f"{sha}:pom.xml"
+        try:
+            size = _git_output(self.repository_path, "cat-file", "-s", ref)
+            if not size.isdigit() or int(size) > 1_000_000:
+                raise ValueError
+            xml = _git_output(self.repository_path, "show", ref)
+            if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml, re.IGNORECASE):
+                raise ValueError
+            root = ET.fromstring(xml)
+            namespace = "{http://maven.apache.org/POM/4.0.0}"
+            if root.tag not in ("project", namespace + "project"):
+                raise ValueError
+            version_tag = namespace + "version" if root.tag.startswith("{") else "version"
+            versions = root.findall(version_tag)
+            if len(versions) != 1 or len(versions[0]):
+                raise ValueError
+            version = (versions[0].text or "").strip()
+            if "${" in version or not github_api._branch_valid(version):
+                raise ValueError
+        except (DesktopBackendError, ET.ParseError, ValueError):
+            raise DesktopBackendError("tag_suggestion_unavailable", message) from None
+        self._record("tags/suggest", "ok", "Read the selected branch project version from pom.xml.")
+        return {"suggestion": version, "matched_count": 0, "source": "pom"}
+
     def suggest_tag_name(self, branch):
         if not self.fetched or branch not in {item["name"] for item in self.branches}:
             raise DesktopBackendError("branch_unverified", "Fetch origin and select a remote branch first.")
+        if uses_pom_tag_suggestion(self.repository, branch):
+            branch_info = next(item for item in self.branches if item["name"] == branch)
+            return self._pom_tag_suggestion(branch_info.get("sha"))
         rules = self.load_settings().get("tag_rules", {})
         rule = next((item for item in rules.get("suggestions", []) if item["branch"] == branch), None)
         if rule is None:
             return {"suggestion": "", "matched_count": 0}
         prefix, suffix = rule["prefix"], rule["suffix"]
         version_pattern = re.compile(re.escape(prefix) + r"([0-9]+)" + re.escape(suffix))
-        try:
-            output = self._fetch_output("ls-remote", "--tags", "--refs", "origin", timeout=60)
-        except DesktopBackendError:
-            raise DesktopBackendError(
-                "tag_suggestion_unavailable", "Could not check origin tags for a suggested version; enter a name manually.") from None
+        cached = self.tags_fresh and self._remote_tag_names is not None
+        if cached:
+            names = self._remote_tag_names
+        else:
+            try:
+                output = self._fetch_output("ls-remote", "--tags", "--refs", "origin", timeout=60)
+            except DesktopBackendError:
+                raise DesktopBackendError(
+                    "tag_suggestion_unavailable", "Could not check origin tags for a suggested version; enter a name manually.") from None
+            names = [ref[len("refs/tags/"):]
+                     for line in output.splitlines()
+                     for _sha, separator, ref in [line.partition("\t")]
+                     if separator and ref.startswith("refs/tags/")]
         versions = []
-        for line in output.splitlines():
-            _sha, separator, ref = line.partition("\t")
-            if not separator or not ref.startswith("refs/tags/"):
-                continue
-            name = ref[len("refs/tags/"):]
+        for name in names:
             if len(name) > 255:
                 continue
             match = version_pattern.fullmatch(name)
@@ -631,31 +715,53 @@ class DesktopBackend:
         if suggestion and not github_api._branch_valid(suggestion):
             raise DesktopBackendError("tag_suggestion_unavailable", "The next suggested version is not a valid Git tag name.")
         self._record("tags/suggest", "ok", "Checked origin tags for the configured version suggestion.")
-        return {"suggestion": suggestion, "matched_count": len(versions)}
+        return {"suggestion": suggestion, "matched_count": len(versions),
+                "source": "cached_tags" if cached else "origin"}
 
     def create_remote_tag(self, branch, tag_name, *, confirmed=False):
         if confirmed is not True:
             raise DesktopBackendError("confirmation_required", "Review and confirm the remote tag before creating it.")
-        if not self.fetched or branch not in {item["name"] for item in self.branches}:
-            raise DesktopBackendError("branch_unverified", "Fetch origin and select a remote branch first.")
-        if not github_api._branch_valid(tag_name):
-            raise DesktopBackendError("invalid_tag", "Enter a valid tag name.")
-        branch_info = next(item for item in self.branches if item["name"] == branch)
-        api = self._api()
+        self._record("tag/create", "started", "Explicitly confirmed remote Tag creation; checking branch and name.")
         try:
-            current = api.branch_tip(self.repository, branch)
-            if current["sha"] != branch_info["sha"]:
-                self.fetched = False
-                raise DesktopBackendError("branch_changed", "The selected branch moved; Fetch again before creating a tag.")
-            created = api.create_tag(self.repository, tag_name, current["sha"])
-        except github_api.APIError as error:
-            if error.code == "tag_exists":
-                raise DesktopBackendError("tag_exists", "That tag already exists on GitHub; nothing was changed.") from None
-            self._raise_api_error(error)
-        self._record("tag/create", "ok", "Remote tag created at the selected branch tip.")
-        self.tags_fresh = False
-        self.workflow_state = None
-        return {**created, "branch": branch}
+            if not self.fetched or branch not in {item["name"] for item in self.branches}:
+                raise DesktopBackendError("branch_unverified", "Fetch origin and select a remote branch first.")
+            if not github_api._branch_valid(tag_name):
+                raise DesktopBackendError("invalid_tag", "Enter a valid tag name.")
+            branch_info = next(item for item in self.branches if item["name"] == branch)
+            api = self._api()
+            try:
+                current = api.branch_tip(self.repository, branch)
+                if current["sha"] != branch_info["sha"]:
+                    self.fetched = False
+                    raise DesktopBackendError(
+                        "branch_changed", "The selected branch moved; Fetch again before creating a tag.")
+                created = api.create_tag(self.repository, tag_name, current["sha"])
+            except github_api.APIError as error:
+                if error.code in ("tag_exists", "github_write_uncertain"):
+                    self.tags_fresh = False
+                    self._remote_tag_names = None
+                if error.code == "tag_exists":
+                    raise DesktopBackendError(
+                        "tag_exists", "That tag already exists on GitHub; nothing was changed.") from None
+                self._raise_api_error(error)
+            self._record("tag/create", "ok", "Remote tag created at the selected branch tip.")
+            self.tags_fresh = False
+            self._remote_tag_names = None
+            self.workflow_state = None
+            return {**created, "branch": branch}
+        except DesktopBackendError as error:
+            detail = {
+                "branch_unverified": "Remote Tag creation blocked: fetch and select a current origin branch.",
+                "branch_changed": "Remote Tag creation blocked: the branch tip changed; fetch and review again.",
+                "invalid_tag": "Remote Tag creation blocked: the supplied name is invalid.",
+                "tag_exists": "Remote Tag creation failed: that name already exists; nothing was changed.",
+                "github_write_uncertain": "Remote Tag result is uncertain; inspect GitHub before retrying.",
+                "github_auth_failed": "Remote Tag creation failed: GitHub authentication was rejected.",
+                "github_auth_required": "Remote Tag creation failed: connect to GitHub first.",
+            }.get(error.code, f"Remote Tag creation failed ({error.code}).")
+            outcome = "warning" if error.code in ("branch_changed", "tag_exists", "github_write_uncertain") else "error"
+            self._record("tag/create", outcome, detail)
+            raise
 
     def compare(self, base, source):
         if not self.fetched:
@@ -699,7 +805,11 @@ class DesktopBackend:
         try:
             result = self._api().reviewers(self.repository, query.strip())
         except github_api.APIError as error:
+            self._record("reviewers/search", "error", f"Reviewer search failed ({error.code}).")
             self._raise_api_error(error)
+        except DesktopBackendError as error:
+            self._record("reviewers/search", "error", f"Reviewer search failed ({error.code}).")
+            raise
         self.reviewer_candidates.update(item["login"] for item in result.get("reviewers", []))
         self._record("reviewers/search", "ok",
                      f"Returned {len(result.get('reviewers', []))} assignable reviewers.")
@@ -804,55 +914,73 @@ class DesktopBackend:
     def create(self, base, source, title, body, reviewers, *, confirmed=False):
         if confirmed is not True:
             raise DesktopBackendError("confirmation_required", "Review and confirm the pull request before creating it.")
-        comparison = self.comparison
-        inspection = self.inspection
-        if (not comparison or comparison.get("base") != base or comparison.get("source") != source
-                or not comparison.get("complete")):
-            raise DesktopBackendError("comparison_stale", "Run a complete remote comparison before creating a PR.")
-        if not inspection or inspection.get("base") != base or inspection.get("source") != source:
-            raise DesktopBackendError("inspection_required", "Inspect for an existing PR before creating one.")
-        if inspection.get("exists"):
-            self._record("pull-requests/create", "skipped", "A matching open PR already exists.")
-            return {"created": False, "existing": inspection.get("pull_request")}
-        if (not isinstance(reviewers, list) or len(reviewers) > 50
-                or any(login not in self.reviewer_candidates for login in reviewers)):
-            raise DesktopBackendError("reviewers_unverified", "Select reviewers returned by the repository-scoped search.")
-        copilot_login = COPILOT_REVIEWER_ALIAS
-        copilot_requested = copilot_login in reviewers
-        if copilot_requested and not self.copilot_reviewer_available:
-            raise DesktopBackendError("reviewers_unverified", "Search for Copilot again before requesting its review.")
-        if github_api.contains_secret(title) or github_api.contains_secret(body):
-            raise DesktopBackendError("content_contains_secret", "Remove credential-like content before creating a PR.")
-        api = self._api()
-        regular_reviewers = [login for login in reviewers if login != copilot_login]
-        for login in regular_reviewers:
-            try:
-                result = api.reviewers(self.repository, login)
-            except github_api.APIError as error:
-                self._raise_api_error(error)
-            if login not in {item["login"] for item in result.get("reviewers", [])}:
-                raise DesktopBackendError("reviewer_validation_failed", "Recheck the reviewer for this repository.")
+        self._record("pull-requests/create", "started", "PR create confirmed; validating current state before the GitHub request.")
         try:
-            result = api.create(
-                self.repository, base, source, title, body, regular_reviewers,
-                comparison["base_sha"], comparison["source_sha"])
-        except github_api.APIError as error:
-            # A failed/uncertain write requires a fresh read-only inspection
-            # before another explicit attempt can be enabled.
-            self.inspection = None
-            self._record("pull-requests/create", "error", "GitHub did not confirm PR creation; inspect before retrying.")
-            self._raise_api_error(error)
-        self.inspection = None
-        if copilot_requested and result.get("created") and result.get("pull_request"):
-            pull_number = result["pull_request"].get("number")
+            comparison = self.comparison
+            inspection = self.inspection
+            if (not comparison or comparison.get("base") != base or comparison.get("source") != source
+                    or not comparison.get("complete")):
+                raise DesktopBackendError("comparison_stale", "Run a complete remote comparison before creating a PR.")
+            if not inspection or inspection.get("base") != base or inspection.get("source") != source:
+                raise DesktopBackendError("inspection_required", "Inspect for an existing PR before creating one.")
+            if inspection.get("exists"):
+                self._record("pull-requests/create", "skipped", "A matching open PR already exists.")
+                return {"created": False, "existing": inspection.get("pull_request")}
+            if (not isinstance(reviewers, list) or len(reviewers) > 50
+                    or any(login not in self.reviewer_candidates for login in reviewers)):
+                raise DesktopBackendError(
+                    "reviewers_unverified", "Select reviewers returned by the repository-scoped search.")
+            copilot_login = COPILOT_REVIEWER_ALIAS
+            copilot_requested = copilot_login in reviewers
+            if copilot_requested and not self.copilot_reviewer_available:
+                raise DesktopBackendError(
+                    "reviewers_unverified", "Search for Copilot again before requesting its review.")
+            if github_api.contains_secret(title) or github_api.contains_secret(body):
+                raise DesktopBackendError("content_contains_secret", "Remove credential-like content before creating a PR.")
+            api = self._api()
+            regular_reviewers = [login for login in reviewers if login != copilot_login]
+            for login in regular_reviewers:
+                try:
+                    reviewer_result = api.reviewers(self.repository, login)
+                except github_api.APIError as error:
+                    self._raise_api_error(error)
+                if login not in {item["login"] for item in reviewer_result.get("reviewers", [])}:
+                    raise DesktopBackendError("reviewer_validation_failed", "Recheck the reviewer for this repository.")
             try:
-                result["copilot_review"] = api.request_copilot_review(self.repository, pull_number)
+                result = api.create(
+                    self.repository, base, source, title, body, regular_reviewers,
+                    comparison["base_sha"], comparison["source_sha"])
             except github_api.APIError as error:
-                if error.code == "github_auth_failed":
-                    self.sign_out()
-                result["copilot_review"] = {
-                    "requested": True, "confirmed": False, "error_code": error.code,
-                }
-        self._record("pull-requests/create", "ok" if result.get("created") else "skipped",
-                     "Pull request created." if result.get("created") else "No pull request was created.")
-        return result
+                # A failed/uncertain write requires a fresh read-only inspection
+                # before another explicit attempt can be enabled.
+                self.inspection = None
+                self._raise_api_error(error)
+            self.inspection = None
+            if copilot_requested and result.get("created") and result.get("pull_request"):
+                pull_number = result["pull_request"].get("number")
+                try:
+                    result["copilot_review"] = api.request_copilot_review(self.repository, pull_number)
+                except github_api.APIError as error:
+                    if error.code == "github_auth_failed":
+                        self.sign_out()
+                    self._record(
+                        "pull-requests/review", "error",
+                        f"Copilot review request was not confirmed ({error.code}); inspect the PR.")
+                    result["copilot_review"] = {
+                        "requested": True, "confirmed": False, "error_code": error.code,
+                    }
+            self._record("pull-requests/create", "ok" if result.get("created") else "skipped",
+                         "Pull request created." if result.get("created") else "No pull request was created.")
+            return result
+        except DesktopBackendError as error:
+            detail = {
+                "comparison_stale": "PR creation blocked: comparison is incomplete or stale.",
+                "inspection_required": "PR creation blocked: inspect for an existing PR first.",
+                "reviewers_unverified": "PR creation blocked: a selected reviewer was not verified for this repository.",
+                "reviewer_validation_failed": "PR creation blocked: a selected reviewer is no longer assignable.",
+                "content_contains_secret": "PR creation blocked: credential-like content was detected.",
+                "github_write_uncertain": "GitHub did not confirm PR creation; inspect GitHub before retrying.",
+            }.get(error.code, f"PR creation failed ({error.code}).")
+            outcome = "warning" if error.code == "github_write_uncertain" else "error"
+            self._record("pull-requests/create", outcome, detail)
+            raise

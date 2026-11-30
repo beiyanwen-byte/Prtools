@@ -18,6 +18,26 @@ SYNTHETIC_TAG_RULES = {"branch_filter": "release-*", "suggestions": [
 ]}
 
 
+def workflow_detail_text(app):
+    """Collect visible text from the structured read-only Workflow detail cards."""
+    parts = []
+
+    def visit(widget):
+        if widget.winfo_class() in ("TLabel", "Label"):
+            text = widget.cget("text")
+            if text:
+                parts.append(str(text))
+        elif widget.winfo_class() == "TLabelframe":
+            title = widget.cget("text")
+            if title:
+                parts.append(str(title))
+        for child in widget.winfo_children():
+            visit(child)
+
+    visit(app._workflow_detail_content)
+    return "\n".join(parts)
+
+
 @unittest.skipUnless(tkinter_available, "tkinter is unavailable in this Python environment")
 class DesktopGuiBranchSearchTests(unittest.TestCase):
     class StubBackend:
@@ -29,6 +49,7 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
             self.commit_detail_calls = []
             self.tag_suggestion_calls = []
             self.workflow_calls = []
+            self.workflow_approval_calls = []
             self.tag_load_calls = 0
             self.comparison = {
                 "repository": "owner/repo", "base": "main", "source": "feature",
@@ -43,6 +64,12 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
 
         def close(self):
             pass
+
+        def connect_saved_repository(self, path, *, expected_repository=None):
+            return None
+
+        def save_repository_credential(self):
+            return {"saved": True}
 
         def load_settings(self):
             return {"draft": self.draft, "tag_rules": SYNTHETIC_TAG_RULES}
@@ -68,6 +95,10 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
             self.workflow_calls.append((reset, workflow_name))
             return {"runs": [], "has_more": False, "scan_limited": False, "warning": ""}
 
+        def workflow_run_approvals(self, run_id):
+            self.workflow_approval_calls.append(run_id)
+            return {"records": [], "truncated": False}
+
         def source_commit_detail(self, sha):
             self.commit_detail_calls.append(sha)
             return {"sha": sha, "message": "Synthetic title\n\nFull message body", "truncated": False}
@@ -78,6 +109,35 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
 
         def activity(self):
             return {"records": []}
+
+    def test_ui_navigation_order_and_minimum_geometry(self):
+        app = DesktopApp(self.StubBackend())
+        app.withdraw()
+        try:
+            tabs = [app.notebook.tab(tab, "text") for tab in app.notebook.tabs()]
+            self.assertEqual([
+                "Workflow / 部署", "Tags / 标签", "代码差异 / Changes",
+                "PR 与审核人 / PR & Reviewers", "Source 提交记录 / Source Commits",
+                "运行日志 / Activity",
+            ], tabs)
+            self.assertEqual((1120, 720), tuple(map(int, app.minsize())))
+            self.assertEqual("220", str(app.repo_sidebar.cget("width")))
+            self.assertTrue(hasattr(app, "pr_canvas"))
+        finally:
+            app.destroy()
+
+    def test_commit_page_initial_split_shows_list_and_detail(self):
+        app = DesktopApp(self.StubBackend())
+        try:
+            app.geometry("1120x720+0+0")
+            app.deiconify()
+            app.notebook.select(app.notebook.tabs()[4])
+            app.update()
+            self.assertGreaterEqual(app.commit_panes.sashpos(0), 80)
+            self.assertGreater(app.commit_list.winfo_height(), 80)
+            self.assertGreater(app.commit_view.winfo_height(), 40)
+        finally:
+            app.destroy()
 
     def test_base_and_source_search_filter_remote_branches_case_insensitively(self):
         app = DesktopApp(self.StubBackend())
@@ -113,6 +173,22 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
         self.assertEqual("release-example", DesktopApp._selected_remote_branch(Variable("origin/release-example")))
         self.assertEqual("", DesktopApp._selected_remote_branch(Variable("feature/local-only")))
 
+    def test_copilot_is_default_reviewer_after_repository_reconnect(self):
+        app = DesktopApp(self.StubBackend())
+        app.withdraw()
+        try:
+            info = {"repository": "owner/repo", "login": "synthetic-user", "private": True,
+                    "default_branch": "main", "current_branch": "feature"}
+            branches = [{"name": "main", "sha": "a" * 40},
+                        {"name": "feature", "sha": "b" * 40}]
+            app._connected((info, branches, {}, {"tags_fresh": True}, "", None, SYNTHETIC_TAG_RULES))
+            self.assertEqual(["copilot"], app.selected_reviewers)
+            self.assertEqual({"copilot"}, app.special_reviewers)
+            self.assertEqual(set(), app.verified_reviewers)
+            self.assertIn("unverified", app.reviewer_selected.get(0))
+        finally:
+            app.destroy()
+
     def test_saved_reviewers_are_prefilled_unverified_until_current_search_matches(self):
         app = DesktopApp(self.StubBackend())
         app.withdraw()
@@ -125,12 +201,12 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
                 "repository": "owner/repo", "base_branch": "main", "source_branch": "feature",
                 "title": "Saved title", "body": "Saved body", "reviewers": ["REVIEWER_EXAMPLE"],
             }, {"count": 2, "added": 0, "updated": 0}, "", None, SYNTHETIC_TAG_RULES))
-            self.assertEqual(["REVIEWER_EXAMPLE"], app.selected_reviewers)
+            self.assertEqual(["REVIEWER_EXAMPLE", "copilot"], app.selected_reviewers)
             self.assertEqual(set(), app.verified_reviewers)
             self.assertTrue(app.create_button.instate(["disabled"]))
 
             app._reviewers_found({"reviewers": [{"login": "reviewer_example", "name": "Reviewer"}]})
-            self.assertEqual(["reviewer_example"], app.selected_reviewers)
+            self.assertEqual(["reviewer_example", "copilot"], app.selected_reviewers)
             self.assertEqual({"reviewer_example"}, app.verified_reviewers)
         finally:
             app.destroy()
@@ -151,7 +227,7 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
             self.assertEqual("origin/dev", app.base.get())
             self.assertEqual("origin/feature", app.source.get())
             self.assertEqual("", app.title_var.get())
-            self.assertEqual([], app.selected_reviewers)
+            self.assertEqual(["copilot"], app.selected_reviewers)
             compare.assert_called_once()
         finally:
             app.destroy()
@@ -245,6 +321,94 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
         finally:
             app.destroy()
 
+    def test_reviewer_searches_are_additive_within_the_current_comparison(self):
+        app = DesktopApp(self.StubBackend())
+        app.withdraw()
+        try:
+            app.selected_reviewers = ["copilot", "reviewer_example"]
+            app.special_reviewers = {"copilot"}
+            app.verified_reviewers = {"copilot"}
+            app._reviewers_found({"reviewers": [{"login": "reviewer_example", "name": "Reviewer"}]})
+            self.assertEqual({"copilot", "reviewer_example"}, app.verified_reviewers)
+            self.assertNotIn("unverified", app.reviewer_selected.get(0))
+        finally:
+            app.destroy()
+
+    def test_unverified_reviewers_keep_create_clickable_and_are_checked_before_confirmation(self):
+        from unittest.mock import patch
+        backend = self.StubBackend()
+        search_calls = []
+
+        def search_reviewers(query):
+            search_calls.append(query)
+            if query == "copilot":
+                return {"reviewers": [{"login": "copilot", "name": "Copilot", "kind": "copilot"}]}
+            return {"reviewers": [{"login": "reviewer_example", "name": "Reviewer"}]}
+
+        backend.search_reviewers = search_reviewers
+        app = DesktopApp(backend)
+        app.withdraw()
+        try:
+            app.repo_info = {"repository": "owner/repo"}
+            app.base.set("origin/main")
+            app.source.set("origin/feature")
+            app.comparison = {
+                "base": "main", "source": "feature", "base_sha": "a" * 40,
+                "source_sha": "b" * 40, "complete": True, "ahead_by": 2,
+            }
+            app.inspection = {"base": "main", "source": "feature", "exists": False}
+            app.title_var.set("Synthetic PR")
+            app.selected_reviewers = ["reviewer_example", "copilot"]
+            app.special_reviewers = {"copilot"}
+            app.verified_reviewers.clear()
+            app._render_selected_reviewers()
+            app._update_controls()
+            self.assertTrue(app.create_button.instate(["!disabled"]))
+            self.assertIn("Click Create to verify", app.create_hint.cget("text"))
+
+            with patch.object(app, "_show_create_confirmation") as show_confirmation:
+                app.confirm_create()
+                deadline = __import__("time").monotonic() + 5
+                while app.busy and __import__("time").monotonic() < deadline:
+                    app.update()
+                    __import__("time").sleep(.02)
+                self.assertFalse(app.busy)
+                self.assertEqual(["reviewer_example", "copilot"], search_calls)
+                self.assertEqual({"reviewer_example", "copilot"}, app.verified_reviewers)
+                show_confirmation.assert_called_once()
+        finally:
+            app.destroy()
+
+    def test_pr_create_failure_is_shown_inline_and_in_error_dialog(self):
+        from unittest.mock import patch
+        from desktop_backend import DesktopBackendError
+        app = DesktopApp(self.StubBackend())
+        app.withdraw()
+        try:
+            error = DesktopBackendError("reviewer_validation_failed", "Synthetic reviewer validation error")
+            with patch("desktop_gui.messagebox.showerror") as show_error:
+                app._pr_create_failed(error)
+            self.assertIn("Synthetic reviewer validation error", app.pr_result.cget("text"))
+            show_error.assert_called_once()
+        finally:
+            app.destroy()
+
+    def test_tag_create_failure_is_shown_inline_and_in_error_dialog(self):
+        from unittest.mock import patch
+        from desktop_backend import DesktopBackendError
+        app = DesktopApp(self.StubBackend())
+        app.withdraw()
+        try:
+            app.tags_fresh = True
+            error = DesktopBackendError("tag_exists", "Synthetic tag already exists")
+            with patch("desktop_gui.messagebox.showerror") as show_error:
+                app._tag_create_failed(error)
+            self.assertFalse(app.tags_fresh)
+            self.assertIn("Synthetic tag already exists", app.tag_result.cget("text"))
+            show_error.assert_called_once()
+        finally:
+            app.destroy()
+
     def test_last_workspace_directory_is_prefilled_on_startup(self):
         expected = r"C:\synthetic\checkout"
         app = DesktopApp(self.StubBackend({"local_repository_path": expected}))
@@ -289,16 +453,46 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
         app.withdraw()
         try:
             app.repo_path.set("synthetic-workspace/project")
-            with patch("desktop_gui.repository_credentials.read", return_value="synthetic-token") as read, \
-                    patch("desktop_gui.repository_credentials.save") as save:
+            with patch.object(backend, "connect_saved_repository", return_value={"repository": "owner/repo", "login": "synthetic-user", "private": True}) as read, \
+                    patch.object(backend, "save_repository_credential") as save:
                 app.connect()
                 deadline = __import__("time").monotonic() + 5
                 while app.busy and __import__("time").monotonic() < deadline:
                     app.update()
                     __import__("time").sleep(.02)
-                read.assert_called_once_with("owner/repo")
+                read.assert_called_once_with("synthetic-workspace/project", expected_repository="owner/repo")
                 save.assert_not_called()
-            self.assertEqual([{}, {"token": "synthetic-token", "expected_repository": "owner/repo"}], calls)
+            self.assertEqual([{}], calls)
+        finally:
+            app.destroy()
+
+    def test_saved_repository_token_is_tried_when_git_helper_requires_sso(self):
+        from unittest.mock import patch
+        from desktop_backend import DesktopBackendError
+        backend = self.StubBackend()
+        backend.describe_repository = lambda _path: {"repository": "owner/repo"}
+        calls = []
+        def connect(_path, **kwargs):
+            calls.append(kwargs)
+            if not kwargs:
+                raise DesktopBackendError("github_sso_required", "SSO approval required")
+            return {"repository": "owner/repo", "login": "synthetic-user", "private": True}
+        backend.connect_repository = connect
+        backend.fetch_remote = lambda: {"tags_fresh": False}
+        backend.load_branches = lambda: []
+        app = DesktopApp(backend)
+        app.withdraw()
+        try:
+            app.repo_path.set("synthetic-workspace/project")
+            with patch.object(backend, "connect_saved_repository", return_value={"repository": "owner/repo", "login": "synthetic-user", "private": True}) as saved:
+                app.connect()
+                deadline = __import__("time").monotonic() + 5
+                while app.busy and __import__("time").monotonic() < deadline:
+                    app.update()
+                    __import__("time").sleep(.02)
+            self.assertEqual([{}], calls)
+            saved.assert_called_once_with("synthetic-workspace/project", expected_repository="owner/repo")
+            self.assertEqual("owner/repo", app.repo_info["repository"])
         finally:
             app.destroy()
 
@@ -316,13 +510,14 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
         app.withdraw()
         try:
             app.repo_path.set("synthetic-workspace/project")
-            with patch("desktop_gui.repository_credentials.read", return_value="synthetic-token"):
+            with patch.object(backend, "connect_saved_repository", return_value={"repository": "owner/repo", "login": "synthetic-user", "private": True}) as saved:
                 app.connect()
                 deadline = __import__("time").monotonic() + 5
                 while app.busy and __import__("time").monotonic() < deadline:
                     app.update()
                     __import__("time").sleep(.02)
-            self.assertEqual([{}, {"token": "synthetic-token", "expected_repository": "owner/repo"}], calls)
+            self.assertEqual([{}], calls)
+            saved.assert_called_once_with("synthetic-workspace/project", expected_repository="owner/repo")
         finally:
             app.destroy()
 
@@ -338,14 +533,42 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
         app.withdraw()
         try:
             app.repo_path.set("synthetic-workspace/project")
-            with patch("desktop_gui.repository_credentials.save") as save:
+            with patch.object(backend, "save_repository_credential") as save:
                 app.connect(token="synthetic-token")
                 deadline = __import__("time").monotonic() + 5
                 while app.busy and __import__("time").monotonic() < deadline:
                     app.update()
                     __import__("time").sleep(.02)
-                save.assert_called_once_with("owner/repo", "synthetic-token")
+                save.assert_called_once_with()
             self.assertEqual("owner/repo", app.repo_info["repository"])
+        finally:
+            app.destroy()
+
+    def test_unavailable_platform_store_keeps_session_and_shows_hint(self):
+        from unittest.mock import patch
+        from desktop_backend import DesktopBackendError
+        backend = self.StubBackend()
+        backend.describe_repository = lambda _path: {"repository": "owner/repo"}
+        backend.connect_repository = lambda _path, **_kwargs: {
+            "repository": "owner/repo", "login": "synthetic-user", "private": True}
+        backend.fetch_remote = lambda: {"tags_fresh": False}
+        backend.load_branches = lambda: []
+        app = DesktopApp(backend)
+        app.withdraw()
+        try:
+            app.workspace_path.set("synthetic-workspace")
+            app.repo_path.set("synthetic-workspace/project")
+            with patch.object(backend, "save_repository_credential", side_effect=DesktopBackendError(
+                    "credential_store_unavailable", "Install libsecret-tools and unlock a keyring.")):
+                app.connect(token="synthetic-token")
+                deadline = __import__("time").monotonic() + 5
+                while app.busy and __import__("time").monotonic() < deadline:
+                    app.update()
+                    __import__("time").sleep(.02)
+            self.assertEqual("owner/repo", app.repo_info["repository"])
+            self.assertIn("session only", app.status.get())
+            self.assertIn("libsecret-tools", app.status.get())
+            self.assertNotIn("synthetic-token", app.status.get())
         finally:
             app.destroy()
 
@@ -361,7 +584,7 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
         app.withdraw()
         try:
             app.repo_path.set("synthetic-workspace/project")
-            with patch("desktop_gui.repository_credentials.save") as save, \
+            with patch.object(backend, "save_repository_credential") as save, \
                     patch("desktop_gui.simpledialog.askstring", return_value=None):
                 app.connect(token="invalid-synthetic-token")
                 deadline = __import__("time").monotonic() + 5
@@ -530,10 +753,13 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
         try:
             app._render_activity({"records": [{"time": "10:00:00", "stage": "fetch", "outcome": "ok",
                                                 "detail": "Fetched 2 branches.\n  + origin/feature\n  ~ origin/main"}]})
-            text = app.activity_view.get("1.0", "end-1c")
-            self.assertIn("fetch", text)
-            self.assertIn("+ origin/feature", text)
-            self.assertIn("~ origin/main", text)
+            rows = app.activity_view.get_children()
+            self.assertEqual(1, len(rows))
+            values = app.activity_view.item(rows[0], "values")
+            self.assertEqual("fetch", values[1])
+            self.assertEqual("ok", values[2])
+            self.assertIn("+ origin/feature", values[3])
+            self.assertIn("~ origin/main", values[3])
         finally:
             app.destroy()
 
@@ -594,29 +820,212 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
             app.workflow_name.set("build-and-push")
             app._workflow_tags_loaded({"runs": [row], "has_more": True, "scan_limited": False,
                                        "warning": ""}, reset=True)
+            deadline = __import__("time").monotonic() + 5
+            while app.busy and __import__("time").monotonic() < deadline:
+                app.update()
+                __import__("time").sleep(.02)
             ids = app.workflow_list.get_children()
             self.assertEqual(1, len(ids))
             self.assertEqual("v2.5.1013-demo", app.workflow_list.item(ids[0], "text"))
             values = app.workflow_list.item(ids[0], "values")
-            self.assertIn("cluster/d1", values[1])
-            self.assertIn("✓", values[1])
-            self.assertIn("cluster/d2", values[2])
-            self.assertIn("cluster/t1", values[3])
+            self.assertIn("✓1", values[1])
+            self.assertIn("◷1", values[1])
+            self.assertIn("✕1", values[1])
             self.assertIn("has_failures", app.workflow_list.item(ids[0], "tags"))
-            self.assertIn("头匹配", values[4])
-            self.assertIn("origin/main", values[4])
             self.assertIn("状态不会自动更新", app.workflow_result.cget("text"))
-            detail = app.workflow_detail.get("1.0", "end-1c")
+            detail = workflow_detail_text(app)
             self.assertIn("origin/main", detail)
             self.assertNotIn("origin/release-example", detail)
+            self.assertIn("cluster/d1", detail)
+            self.assertIn("cluster/d2", detail)
+            self.assertIn("cluster/t1", detail)
             self.assertIn("Job 成功不保证", detail)
             app.workflow_show_related.set(True)
             app._workflow_selected()
-            self.assertIn("origin/release-example", app.workflow_detail.get("1.0", "end-1c"))
+            self.assertIn("origin/release-example", workflow_detail_text(app))
             with patch("desktop_gui.webbrowser.open") as open_url:
                 app._open_workflow_run()
             open_url.assert_called_once_with("https://github.com/owner/repo/actions/runs/123")
             self.assertTrue(app.workflow_more_button.instate(["!disabled"]))
+        finally:
+            app.destroy()
+
+    def test_workflow_detail_uses_scrollable_read_only_cards_for_distinct_sections(self):
+        app = DesktopApp(self.StubBackend())
+        app.withdraw()
+        try:
+            app.repo_info = {"repository": "owner/repo"}
+            app._workflow_tags_loaded({"runs": [{
+                "id": 123, "tag": "v1-synthetic", "run_number": 4, "run_attempt": 1,
+                "status": "completed", "conclusion": "success", "actor": "synthetic-actor",
+                "jobs": [{"environment": "synthetic-cluster/d1", "state": "success"}],
+                "branches": {"available": True, "exact": ["main"], "exact_count": 1,
+                             "related": [], "related_count": 0},
+            }], "has_more": False}, reset=True)
+
+            cards = [child for child in app._workflow_detail_content.winfo_children()
+                     if child.winfo_class() == "TLabelframe"]
+            titles = [card.cget("text") for card in cards]
+            self.assertEqual([
+                "运行摘要与触发者 / Run summary & trigger actor",
+                "环境审批 / Environment approvals",
+                "部署 Job / Deployment jobs",
+                "分支关联 / Branch associations",
+            ], titles)
+            self.assertEqual("Treeview", app.workflow_list.winfo_class())
+            self.assertEqual("Canvas", app.workflow_detail_canvas.winfo_class())
+            self.assertEqual("vertical", str(app.workflow_detail_scrollbar.cget("orient")))
+            self.assertIn("synthetic-actor", workflow_detail_text(app))
+            self.assertIn("synthetic-cluster/d1", workflow_detail_text(app))
+            self.assertEqual([], [widget for card in cards for widget in card.winfo_children()
+                                 if widget.winfo_class() in ("TEntry", "Text", "Entry")])
+        finally:
+            app.destroy()
+
+    def test_workflow_details_show_environment_approvers_as_run_history(self):
+        backend = self.StubBackend()
+        backend.workflow_run_approvals = lambda _id: {"records": [
+            {"environment": "cluster/d1", "state": "approved", "user": "reviewer-d1"},
+            {"environment": "cluster/t1", "state": "approved", "user": "reviewer-t1"},
+            {"environment": "cluster/t3", "state": "rejected", "user": "reviewer-t3"},
+        ], "truncated": False}
+        app = DesktopApp(backend)
+        app.withdraw()
+        try:
+            app.workspace_path.set("synthetic-workspace")
+            app.repo_info = {"repository": "owner/repo"}
+            row = {"id": 123, "tag": "v1", "run_attempt": 2, "actor": "run-actor",
+                   "jobs": [{"environment": "cluster/t1", "state": "success"}],
+                   "branches": {"available": False}}
+            app._workflow_tags_loaded({"runs": [row], "has_more": False}, reset=True)
+            deadline = __import__("time").monotonic() + 5
+            while app.busy and __import__("time").monotonic() < deadline:
+                app.update()
+                __import__("time").sleep(.02)
+            detail = workflow_detail_text(app)
+            self.assertIn("Run actor: run-actor", detail)
+            self.assertIn("cluster/d1 · 已批准 / approved: @reviewer-d1", detail)
+            self.assertIn("cluster/t1 · 已批准 / approved: @reviewer-t1", detail)
+            self.assertIn("cluster/t3 · 已拒绝 / rejected: @reviewer-t3", detail)
+            self.assertIn("可能包含其他重跑尝试", detail)
+            self.assertIn("审批人不等同于实际执行者", detail)
+        finally:
+            app.destroy()
+
+    def test_workflow_cards_preserve_empty_and_truncated_states(self):
+        app = DesktopApp(self.StubBackend())
+        app.withdraw()
+        try:
+            app.repo_info = {"repository": "owner/repo"}
+            app._workflow_tags_loaded({"runs": [], "has_more": False}, reset=True)
+            self.assertIn("No matching tag runs", workflow_detail_text(app))
+
+            row = {"id": 123, "tag": "v1", "status": "completed", "jobs": [],
+                   "approval_state": "loaded",
+                   "approvals": {"records": [{"environment": "synthetic-env", "state": "approved",
+                                                 "user": "synthetic-approver"}], "truncated": True},
+                   "branches": {"available": True, "exact": ["main"], "exact_count": 2,
+                                "related": ["release-example"], "related_count": 3}}
+            app._workflow_tags_loaded({"runs": [row], "has_more": False}, reset=True)
+            app.workflow_show_related.set(True)
+            app._workflow_selected()
+            detail = workflow_detail_text(app)
+            self.assertIn("审批记录已截断 / Review history truncated", detail)
+            self.assertIn("Tip match list truncated (2 total)", detail)
+            self.assertIn("Association list truncated (3 total)", detail)
+        finally:
+            app.destroy()
+
+    def test_workflow_approval_selection_changes_do_not_mix_run_histories(self):
+        import threading
+        backend = self.StubBackend()
+        released = threading.Event()
+        calls = []
+        def read_reviews(run_id):
+            calls.append(run_id)
+            if run_id == 1:
+                released.wait(5)
+            return {"records": [{"environment": "cluster/t1", "state": "approved",
+                                  "user": "reviewer-one" if run_id == 1 else "reviewer-two"}],
+                    "truncated": False}
+        backend.workflow_run_approvals = read_reviews
+        app = DesktopApp(backend)
+        app.withdraw()
+        try:
+            app.workspace_path.set("synthetic-workspace")
+            app.repo_info = {"repository": "owner/repo"}
+            rows = [{"id": 1, "tag": "v1", "jobs": [], "branches": {"available": False}},
+                    {"id": 2, "tag": "v2", "jobs": [], "branches": {"available": False}}]
+            app._workflow_tags_loaded({"runs": rows, "has_more": False}, reset=True)
+            app.workflow_list.selection_set("1")
+            app._workflow_selected()
+            released.set()
+            deadline = __import__("time").monotonic() + 8
+            while (app.busy or app._pending_workflow_approval_row is not None) and __import__("time").monotonic() < deadline:
+                app.update()
+                __import__("time").sleep(.02)
+            self.assertEqual([1, 2], calls)
+            detail = workflow_detail_text(app)
+            self.assertIn("reviewer-two", detail)
+            self.assertNotIn("reviewer-one", detail)
+        finally:
+            released.set()
+            app.destroy()
+
+    def test_workflow_approval_result_is_discarded_after_repository_switch(self):
+        import threading
+        backend = self.StubBackend()
+        released = threading.Event()
+        def read_reviews(run_id):
+            if run_id == 1:
+                released.wait(5)
+            return {"records": [{"environment": "cluster/t1", "state": "approved",
+                                  "user": "old-reviewer" if run_id == 1 else "new-reviewer"}],
+                    "truncated": False}
+        backend.workflow_run_approvals = read_reviews
+        app = DesktopApp(backend)
+        app.withdraw()
+        try:
+            app.workspace_path.set("synthetic-workspace")
+            app.repo_info = {"repository": "owner/old-repo"}
+            app._workflow_tags_loaded({"runs": [{"id": 1, "tag": "v1", "jobs": [],
+                                                  "branches": {"available": False}}]}, reset=True)
+            app._reset_workflow_view()
+            app.repo_info = {"repository": "owner/new-repo"}
+            app._workflow_tags_loaded({"runs": [{"id": 2, "tag": "v2", "jobs": [],
+                                                  "branches": {"available": False}}]}, reset=True)
+            released.set()
+            deadline = __import__("time").monotonic() + 8
+            while (app.busy or app._pending_workflow_approval_row is not None) and __import__("time").monotonic() < deadline:
+                app.update()
+                __import__("time").sleep(.02)
+            detail = workflow_detail_text(app)
+            self.assertIn("new-reviewer", detail)
+            self.assertNotIn("old-reviewer", detail)
+        finally:
+            released.set()
+            app.destroy()
+
+    def test_workflow_approval_failure_is_not_reported_as_no_reviews(self):
+        from desktop_backend import DesktopBackendError
+        backend = self.StubBackend()
+        def fail(_id):
+            raise DesktopBackendError("github_access_denied", "Review history unavailable")
+        backend.workflow_run_approvals = fail
+        app = DesktopApp(backend)
+        app.withdraw()
+        try:
+            app.workspace_path.set("synthetic-workspace")
+            app.repo_info = {"repository": "owner/repo"}
+            row = {"id": 123, "tag": "v1", "actor": "run-actor", "jobs": [], "branches": {"available": False}}
+            app._workflow_tags_loaded({"runs": [row], "has_more": False}, reset=True)
+            deadline = __import__("time").monotonic() + 5
+            while app.busy and __import__("time").monotonic() < deadline:
+                app.update()
+                __import__("time").sleep(.02)
+            detail = workflow_detail_text(app)
+            self.assertIn("审批记录不可用", detail)
+            self.assertNotIn("未找到审批记录", detail)
         finally:
             app.destroy()
 
@@ -629,11 +1038,10 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
                    "branches": {"available": True, "exact": [], "exact_count": 0,
                                 "related": ["release-example", "feature/payment"], "related_count": 2}}
             app._workflow_tags_loaded({"runs": [row], "has_more": False}, reset=True)
-            branch_cell = app.workflow_list.item("0", "values")[4]
-            self.assertIn("关联 2", branch_cell)
-            self.assertIn("origin/release-example", branch_cell)
-            self.assertIn("origin/feature/payment", branch_cell)
-            detail = app.workflow_detail.get("1.0", "end-1c")
+            detail = workflow_detail_text(app)
+            self.assertIn("关联 2", detail)
+            self.assertIn("origin/release-example", detail)
+            self.assertIn("origin/feature/payment", detail)
             self.assertIn("origin/release-example", detail)
             self.assertIn("origin/feature/payment", detail)
         finally:
@@ -648,9 +1056,9 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
             jobs.append({"environment": "example-cluster/t1", "state": "failure"})
             app._workflow_tags_loaded({"runs": [{"id": 1, "tag": "v1", "status": "waiting",
                 "jobs": jobs, "branches": {"available": False}}], "has_more": False}, reset=True)
-            failure_cell = app.workflow_list.item("0", "values")[3]
-            self.assertTrue(failure_cell.startswith("example-cluster/t1"))
-            detail = app.workflow_detail.get("1.0", "end-1c")
+            environment_summary = app.workflow_list.item("0", "values")[1]
+            self.assertIn("✕8", environment_summary)
+            detail = workflow_detail_text(app)
             self.assertIn("example-cluster/t1 (failure)", detail)
             self.assertIn("example-cluster/d6 (cancelled)", detail)
         finally:
@@ -666,14 +1074,40 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
                    "jobs": [{"environment": "example-cluster/t1", "state": "waiting"}],
                    "branches": {"available": False}}
             app._workflow_tags_loaded({"runs": [row], "has_more": False}, reset=True)
-            self.assertEqual("—", app.workflow_list.item("0", "values")[3])
+            self.assertEqual("◷1", app.workflow_list.item("0", "values")[1])
             failed = {**row, "jobs": [{"environment": "example-cluster/t1", "state": "failure"}]}
             app._workflow_tags_loaded({"runs": [failed], "has_more": False}, reset=True)
             values = app.workflow_list.item("0", "values")
             self.assertEqual("waiting", values[0])
-            self.assertEqual("example-cluster/t1", values[3])
+            self.assertEqual("✕1", values[1])
+            self.assertIn("example-cluster/t1 (failure)", workflow_detail_text(app))
             self.assertIn("has_failures", app.workflow_list.item("0", "tags"))
             self.assertIn(app.workflow_refreshed_at, app.workflow_result.cget("text"))
+        finally:
+            app.destroy()
+
+    def test_workflow_default_follows_repository_switch_and_is_visible(self):
+        from unittest.mock import patch
+        backend = self.StubBackend()
+        app = DesktopApp(backend)
+        app.withdraw()
+        try:
+            cases = (("owner/tsp-service", "build-and-deploy.yaml"),
+                     ("owner/example-common-model", "build-and-push.yaml"),
+                     ("owner/example-common-lib", "build-and-push.yaml"),
+                     ("owner/tsp-service", "build-and-deploy.yaml"))
+            for repository, expected in cases:
+                with self.subTest(repository=repository):
+                    app._clear_repository_state(keep_path=True)
+                    self.assertEqual("", app.workflow_name.get())
+                    info = {"repository": repository, "login": "synthetic-user", "private": True}
+                    with patch.object(app, "_queue_workflow_load"):
+                        app._connected((info, [], {}, None, "", None, {}))
+                    self.assertEqual(expected, app.workflow_name.get())
+                    self.assertTrue(app.workflow_name_entry.grid_info())
+                    with patch.object(app, "_run_async", side_effect=lambda _label, work, *_args, **_kwargs: work()):
+                        app.load_workflow_tags(reset=True)
+                    self.assertEqual((True, expected), backend.workflow_calls[-1])
         finally:
             app.destroy()
 
@@ -713,9 +1147,9 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
                 "jobs": [], "jobs_error": "unavailable", "branches": {"available": False}}],
                 "has_more": False}, reset=True)
             values = app.workflow_list.item("0", "values")
-            self.assertEqual("读取失败", values[1])
-            self.assertIn("unavailable", values[4])
-            self.assertIn("部署环境未能读取", app.workflow_detail.get("1.0", "end-1c"))
+            self.assertIn("读取失败", values[1])
+            self.assertIn("unavailable", workflow_detail_text(app))
+            self.assertIn("部署 Job 未能读取", workflow_detail_text(app))
         finally:
             app.destroy()
 
@@ -751,6 +1185,46 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
             self.assertEqual(1, len(rows))
             self.assertEqual("release", rows[0]["branch"]["name"])
             self.assertEqual("prod-2026", rows[0]["tags"])
+        finally:
+            app.destroy()
+
+    def test_missing_tag_filter_defaults_to_env_d_and_respects_configured_value(self):
+        app = DesktopApp(self.StubBackend())
+        app.withdraw()
+        try:
+            app._apply_tag_rules({})
+            self.assertEqual("env-d*", app.tag_branch_search.get())
+            self.assertTrue(app._tag_branch_default_active)
+            app._branch_tags_loaded({"tags": [{"name": "v1", "sha": "a" * 40}], "branches": [
+                {"name": "env-d1", "sha": "a" * 40, "tag_indexes": [0]},
+                {"name": "main", "sha": "a" * 40, "tag_indexes": [0]},
+                {"name": "env_d1_2b4", "sha": "a" * 40, "tag_indexes": [0]},
+            ]})
+            self.assertEqual(["env-d1"], [row["branch"]["name"] for row in app.tag_rows.values()])
+            app.tag_branch_search.set("env_d*")
+            self.assertEqual(["env_d1_2b4"], [row["branch"]["name"] for row in app.tag_rows.values()])
+            app._apply_tag_rules({"branch_filter": ""})
+            self.assertEqual("", app.tag_branch_search.get())
+            app._apply_tag_rules({"branch_filter": "custom-*"})
+            self.assertEqual("custom-*", app.tag_branch_search.get())
+        finally:
+            app.destroy()
+
+    def test_model_lib_default_filter_includes_target_branch_without_tags(self):
+        app = DesktopApp(self.StubBackend())
+        app.withdraw()
+        try:
+            for repository in ("owner/example-common-model", "owner/example-common-lib"):
+                with self.subTest(repository=repository):
+                    app.repo_info = {"repository": repository}
+                    app._apply_tag_rules({"branch_filter": "env-d*"}, repository)
+                    self.assertEqual("env_d1_2b4", app.tag_branch_search.get())
+                    app._branch_tags_loaded({"tags": [], "branches": [
+                        {"name": "env_d1_2b4", "sha": "a" * 40, "tag_indexes": []},
+                        {"name": "main", "sha": "b" * 40, "tag_indexes": []},
+                    ]})
+                    self.assertEqual(["env_d1_2b4"], [row["branch"]["name"] for row in app.tag_rows.values()])
+                    self.assertIn("no tags", next(iter(app.tag_rows.values()))["tags"].lower())
         finally:
             app.destroy()
 
@@ -890,6 +1364,31 @@ class DesktopGuiBranchSearchTests(unittest.TestCase):
             self.assertEqual("v2.5.1014-demo", entry.get())
             self.assertEqual(["release-example"], backend.tag_suggestion_calls)
             self.assertTrue(button.instate(["!disabled"]))
+            backend.create_remote_tag.assert_not_called()
+            dialog.destroy()
+        finally:
+            app.destroy()
+
+    def test_pom_tag_suggestion_is_loaded_without_a_configured_rule(self):
+        from unittest.mock import Mock
+        backend = self.StubBackend()
+        backend.suggest_tag_name = Mock(return_value={"suggestion": "1.2.3-2b4", "source": "pom"})
+        backend.create_remote_tag = Mock()
+        app = DesktopApp(backend)
+        app.withdraw()
+        try:
+            app.repo_info = {"repository": "owner/example-common-model"}
+            app.remote_fresh = app.tags_fresh = True
+            app.remote_branch_shas = {"env_d1_2b4": "a" * 40}
+            app.confirm_create_tag({"name": "env_d1_2b4", "sha": "a" * 40})
+            dialog, entry, button = self._tag_dialog_controls(app)
+            deadline = __import__("time").monotonic() + 5
+            while app.busy and __import__("time").monotonic() < deadline:
+                app.update()
+                __import__("time").sleep(.02)
+            self.assertEqual("1.2.3-2b4", entry.get())
+            self.assertTrue(button.instate(["!disabled"]))
+            backend.suggest_tag_name.assert_called_once_with("env_d1_2b4")
             backend.create_remote_tag.assert_not_called()
             dialog.destroy()
         finally:

@@ -16,7 +16,9 @@ The application uses Git's configured credential helper; an alternative token ca
 be supplied through the desktop dialog when needed.
 
 For setup, token permissions, operations, local privacy and troubleshooting,
-see [操作说明](docs/操作说明.md).
+see [操作说明](docs/操作说明.md). For the desktop JSON IPC and GitHub API contract,
+see [接口文档](docs/接口文档.md). For the maintained functional requirements,
+rules, limitations and change checklist, see [功能需求与规则](docs/功能需求与规则.md).
 
 ## Project layout
 

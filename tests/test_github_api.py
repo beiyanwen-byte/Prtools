@@ -41,6 +41,9 @@ class GitHubAPITest(unittest.TestCase):
         self.assertEqual([], result["runs"])
         self.assertIn("/build-and-push.yaml/runs", get.call_args.args[0])
         with patch.object(api, "_get", return_value=({"workflow_runs": []}, {})) as get:
+            api.workflow_runs("owner/example-common-model", 1, workflow_name="build-and-push.yaml")
+        self.assertIn("/build-and-push.yaml/runs", get.call_args.args[0])
+        with patch.object(api, "_get", return_value=({"workflow_runs": []}, {})) as get:
             api.workflow_runs("owner/repo", 1, workflow_name="build-and-deploy.yaml")
         self.assertIn("/build-and-deploy.yaml/runs", get.call_args.args[0])
 
@@ -85,6 +88,42 @@ class GitHubAPITest(unittest.TestCase):
         self.assertTrue(jobs[0]["sync_confirmed"])
         self.assertFalse(jobs[-1]["sync_confirmed"])
         self.assertFalse(get.call_args.kwargs.get("write", False))
+
+    def test_workflow_approvals_read_environment_history_without_comments(self):
+        api = github_api.GitHubAPI(self.TOKEN)
+        payload = [
+            {"state": "approved", "user": {"login": "synthetic-reviewer-one"},
+             "environments": [{"name": "cluster/d1"}, {"name": "cluster/t1"}], "comment": "private comment"},
+            {"state": "rejected", "user": {"login": "synthetic_reviewer_two"},
+             "environments": [{"name": "cluster/t3"}], "comment": "private comment"},
+        ]
+        with patch.object(api, "_get", return_value=(payload, {})) as get:
+            result = api.workflow_run_approvals("owner/repo", 123)
+        self.assertEqual([
+            {"environment": "cluster/d1", "state": "approved", "user": "synthetic-reviewer-one"},
+            {"environment": "cluster/t1", "state": "approved", "user": "synthetic-reviewer-one"},
+            {"environment": "cluster/t3", "state": "rejected", "user": "synthetic_reviewer_two"},
+        ], result["records"])
+        self.assertFalse(result["truncated"])
+        self.assertNotIn("private comment", repr(result))
+        self.assertEqual("/repos/owner/repo/actions/runs/123/approvals", get.call_args.args[0])
+        self.assertFalse(get.call_args.kwargs.get("write", False))
+
+    def test_workflow_approvals_reject_invalid_shapes_and_bound_records(self):
+        api = github_api.GitHubAPI(self.TOKEN)
+        invalid = ({}, [{"state": "approved", "user": None, "environments": []}],
+                   [{"state": "unknown", "user": {"login": "user"}, "environments": []}],
+                   [{"state": "approved", "user": {"login": "user"}, "environments": [{"name": ""}]}])
+        for payload in invalid:
+            with self.subTest(payload=type(payload).__name__), patch.object(api, "_get", return_value=(payload, {})):
+                with self.assertRaises(github_api.APIError):
+                    api.workflow_run_approvals("owner/repo", 123)
+        review = {"state": "approved", "user": {"login": "synthetic-user"},
+                  "environments": [{"name": "example-env"}] * 50}
+        with patch.object(api, "_get", return_value=([review] * 11, {})):
+            result = api.workflow_run_approvals("owner/repo", 123)
+        self.assertEqual(500, len(result["records"]))
+        self.assertTrue(result["truncated"])
 
     def test_device_flow_start_validates_fixed_verification_uri_and_response(self):
         good = {
