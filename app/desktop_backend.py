@@ -402,7 +402,9 @@ class DesktopBackend:
         self.workflow_state = None
         try:
             before = self._remote_ref_map()
-            self._fetch_output("fetch", "--no-recurse-submodules", "--no-tags", "origin", timeout=180)
+            self._fetch_output("-c", "fetch.pruneTags=false", "-c", "remote.origin.pruneTags=false",
+                               "fetch", "--no-recurse-submodules", "--no-tags", "--refmap=", "origin",
+                               "+refs/heads/*:refs/remotes/origin/*", timeout=180)
             after = self._remote_ref_map()
         except DesktopBackendError:
             self._record("fetch", "error", f"Repository {self.repository}: Git fetch failed; raw Git output was suppressed.")
@@ -432,7 +434,8 @@ class DesktopBackend:
         try:
             # Keep remote tags in an application-owned remote-tracking namespace.
             # This avoids overwriting conflicting user-created refs/tags.
-            self._fetch_output("fetch", "--no-recurse-submodules", "--no-tags", "--prune", "origin",
+            self._fetch_output("-c", "fetch.pruneTags=false", "-c", "remote.origin.pruneTags=false",
+                               "fetch", "--no-recurse-submodules", "--no-tags", "--prune", "--refmap=", "origin",
                                "+refs/tags/*:refs/remotes/origin-tags/*", timeout=180)
             after_tags = self._tag_ref_map("refs/remotes/origin-tags")
             self._remote_tag_names = frozenset(after_tags)
