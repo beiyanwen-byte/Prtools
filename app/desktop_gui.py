@@ -87,14 +87,25 @@ class DesktopApp(tk.Tk):
         self.tag_rows = {}
         self.status = tk.StringVar(value="选择本地 GitHub 仓库，然后连接 / Select a local GitHub repository")
 
+        self.branch_suggestion_values = tk.StringVar()
+        self.branch_suggestions = tk.Listbox(self, listvariable=self.branch_suggestion_values,
+                                             exportselection=False, takefocus=False, activestyle="none")
+        self.branch_suggestion_box = None
+        self.branch_suggestions.bind("<Button-1>", self._click_branch_suggestion)
         self._build()
         for box, selected, entry in ((self.base_box, self.base, self.base_search),
                                      (self.source_box, self.source, self.source_search)):
             selected.trace_add("write", lambda *_args, selection=selected, text=entry: text.set(selection.get()))
-            entry.trace_add("write", self._branch_input_changed)
+            entry.trace_add("write", lambda *_args, widget=box: self._branch_input_changed(widget))
+            box.configure(postcommand=self._hide_branch_suggestions)
             box.bind("<<ComboboxSelected>>", lambda event, selection=selected: self._accept_branch_input(event.widget, selection))
             box.bind("<Return>", lambda event, selection=selected: self._accept_branch_input(event.widget, selection))
             box.bind("<Escape>", lambda _event, selection=selected, text=entry: self._cancel_branch_input(selection, text))
+            box.bind("<FocusOut>", self._hide_branch_suggestions)
+            box.bind("<KeyRelease-BackSpace>", lambda event: self._show_branch_suggestions(event.widget))
+            box.bind("<KeyRelease-Delete>", lambda event: self._show_branch_suggestions(event.widget))
+            box.bind("<Down>", lambda event: self._move_branch_suggestion(event.widget, 1))
+            box.bind("<Up>", lambda event: self._move_branch_suggestion(event.widget, -1))
         self._drain_after_id = self.after(80, self._drain_events)
         self._restore_after_id = self.after(120, self.restore_last_repository_path)
         self._environment_check_after_id = self.after(200, self._check_environment_once)
@@ -2099,9 +2110,55 @@ class DesktopApp(tk.Tk):
             self.repo_path.set("")
         self._update_controls()
 
-    def _branch_input_changed(self, *_args):
+    def _branch_input_changed(self, box):
         self._filter_branch_options()
         self._update_controls()
+        if self.focus_get() is not box:
+            return
+        selected, text = ((self.base, self.base_search) if box is self.base_box else
+                          (self.source, self.source_search))
+        if text.get() == selected.get():
+            self._hide_branch_suggestions()
+        else:
+            self._show_branch_suggestions(box)
+
+    def _show_branch_suggestions(self, box):
+        matches = box["values"]
+        if not matches or not self.repo_info or self.busy or self.focus_get() is not box:
+            self._hide_branch_suggestions()
+            return
+        self.branch_suggestion_box = box
+        self.branch_suggestion_values.set(tuple(matches))
+        self.branch_suggestions.selection_clear(0, "end")
+        self.branch_suggestions.yview_moveto(0)
+        self.branch_suggestions.configure(height=min(len(matches), 7))
+        self.branch_suggestions.place(in_=box, rely=1, relwidth=1)
+        self.branch_suggestions.lift()
+
+    def _hide_branch_suggestions(self, _event=None):
+        self.branch_suggestions.place_forget()
+        self.branch_suggestion_box = None
+
+    def _move_branch_suggestion(self, box, direction):
+        if self.branch_suggestion_box is not box:
+            return None  # Let Tk open the normal dropdown.
+        current = self.branch_suggestions.curselection()
+        last = self.branch_suggestions.size() - 1
+        index = current[0] + direction if current else (0 if direction > 0 else last)
+        index = min(max(index, 0), last)
+        self.branch_suggestions.selection_clear(0, "end")
+        self.branch_suggestions.selection_set(index)
+        self.branch_suggestions.see(index)
+        return "break"
+
+    def _click_branch_suggestion(self, event):
+        box = self.branch_suggestion_box
+        if box is not None:
+            index = self.branch_suggestions.nearest(event.y)
+            self.branch_suggestions.selection_clear(0, "end")
+            self.branch_suggestions.selection_set(index)
+            self._accept_branch_input(box, self.base if box is self.base_box else self.source)
+        return "break"
 
     def _branch_input_pending(self):
         return self.base_search.get() != self.base.get() or self.source_search.get() != self.source.get()
@@ -2112,6 +2169,10 @@ class DesktopApp(tk.Tk):
         text = box.get().strip()
         matches = box["values"]
         exact = text if text.startswith("origin/") else f"origin/{text}"
+        if self.branch_suggestion_box is box:
+            highlighted = self.branch_suggestions.curselection()
+            if highlighted:
+                exact = self.branch_suggestions.get(highlighted[0])
         if exact not in matches:
             if not text or len(matches) != 1:
                 self.status.set("请选择匹配的远程分支 / Select a matching remote branch")
@@ -2119,13 +2180,14 @@ class DesktopApp(tk.Tk):
             exact = matches[0]
         previous = selected.get()
         selected.set(exact)
+        self._hide_branch_suggestions()
         if exact != previous:
             self._branch_selection_changed()
         return "break"
 
-    @staticmethod
-    def _cancel_branch_input(selected, text):
+    def _cancel_branch_input(self, selected, text):
         text.set(selected.get())
+        self._hide_branch_suggestions()
         return "break"
 
     def _filter_branch_options(self):
@@ -2233,6 +2295,8 @@ class DesktopApp(tk.Tk):
         search_state = "normal" if self.repo_info and not self.busy else "disabled"
         self.base_box.configure(state=search_state)
         self.source_box.configure(state=search_state)
+        if search_state == "disabled":
+            self._hide_branch_suggestions()
         branch_input_pending = self._branch_input_pending()
         base = self._selected_remote_branch(self.base)
         source = self._selected_remote_branch(self.source)
