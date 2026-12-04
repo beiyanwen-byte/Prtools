@@ -21,7 +21,8 @@ from threading import Lock
 _WRITE_LOCK = Lock()
 SUPPORTED_FIELDS = {
     "repo", "base", "base_ref", "reviewers", "desktop_configured",
-    "github_app_client_id", "desktop_pr_workflow", "desktop_branch_selections", "desktop_tag_rules",
+    "github_app_client_id", "desktop_pr_workflow", "desktop_branch_selections",
+    "desktop_reviewer_selections", "desktop_tag_rules",
 }
 _SECRET_FIELD_NAMES = frozenset({
     "token", "tokens", "secret", "secrets", "privatekey", "credential",
@@ -190,6 +191,31 @@ def _validate_known_fields(value):
         if any(not isinstance(selection[field], str) or len(selection[field]) > 255
                for field in ("base_branch", "source_branch")):
             raise PreferencesError("preferences_invalid", "A saved branch name is invalid.")
+
+    reviewer_selections = value.get("desktop_reviewer_selections", [])
+    if not isinstance(reviewer_selections, list) or len(reviewer_selections) > 1000:
+        raise PreferencesError("preferences_invalid", "The saved reviewer selections are invalid.")
+    seen_reviewer_repositories = set()
+    for selection in reviewer_selections:
+        if not isinstance(selection, dict) or set(selection) != {"repository", "reviewers"}:
+            raise PreferencesError("preferences_invalid", "A saved reviewer selection is invalid.")
+        repository = selection["repository"]
+        if (not isinstance(repository, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,39}/[A-Za-z0-9_.-]{1,100}", repository)
+                or repository.split("/")[1] in (".", "..")
+                or repository.casefold() in seen_reviewer_repositories):
+            raise PreferencesError("preferences_invalid", "A saved repository identity is invalid.")
+        seen_reviewer_repositories.add(repository.casefold())
+        reviewers = selection["reviewers"]
+        if not isinstance(reviewers, list) or len(reviewers) > 50:
+            raise PreferencesError("preferences_invalid", "A saved reviewer selection is invalid.")
+        seen_logins = set()
+        for login in reviewers:
+            if (not isinstance(login, str) or not login or len(login) > 39
+                    or any(ord(char) < 32 or ord(char) == 127 for char in login)
+                    or login.casefold() in seen_logins):
+                raise PreferencesError("preferences_invalid", "A saved reviewer login is invalid.")
+            seen_logins.add(login.casefold())
 
     if "desktop_pr_workflow" not in value:
         return
@@ -379,7 +405,7 @@ def _merge_preferences(existing, changes, merge):
             combined = dict(previous) if isinstance(previous, dict) else {}
             combined.update(value)
             updated[key] = combined
-        elif key == "desktop_branch_selections" and merge:
+        elif key in ("desktop_branch_selections", "desktop_reviewer_selections") and merge:
             _validate_known_fields({key: value})
             previous = updated.get(key, [])
             combined = list(previous)

@@ -618,7 +618,8 @@ class DesktopApp(tk.Tk):
                 branches = self.backend.load_branches()
                 settings = self.backend.load_settings()
                 return (info, branches, settings.get("draft", {}), fetch, fetch_error,
-                        settings.get("branch_selection"), settings.get("tag_rules", {}))
+                        settings.get("branch_selection"), settings.get("reviewer_selection"),
+                        settings.get("tag_rules", {}))
             except Exception:
                 self.backend.sign_out()
                 raise
@@ -651,7 +652,7 @@ class DesktopApp(tk.Tk):
         self.tag_suggestion_branches = {rule["branch"] for rule in tag_rules.get("suggestions", [])}
 
     def _connected(self, result):
-        info, branches, draft, _fetch, fetch_error, branch_selection, tag_rules = result
+        info, branches, draft, _fetch, fetch_error, branch_selection, reviewer_selection, tag_rules = result
         self.tag_load_pending = False
         self._apply_tag_rules(tag_rules, info["repository"])
         names = [item["name"] for item in branches]
@@ -695,20 +696,29 @@ class DesktopApp(tk.Tk):
             self.title_var.set(draft.get("title", ""))
             self.body.delete("1.0", "end")
             self.body.insert("1.0", draft.get("body", ""))
-            self.selected_reviewers = list(draft.get("reviewers", []))
-            if not any(login.casefold() == "copilot" for login in self.selected_reviewers):
-                self.selected_reviewers.append("copilot")
-            self.special_reviewers = {
-                login for login in self.selected_reviewers
-                if login.casefold() == "copilot"
-            }
             self.draft_context = (info["repository"], base, source)
         else:
             self.title_var.set("")
             self.body.delete("1.0", "end")
-            self.selected_reviewers = ["copilot"]
-            self.special_reviewers = {"copilot"}
             self.draft_context = None
+
+        saved_reviewers = (reviewer_selection if isinstance(reviewer_selection, dict)
+                           and isinstance(reviewer_selection.get("repository"), str)
+                           and reviewer_selection["repository"].casefold() == repo_key
+                           and isinstance(reviewer_selection.get("reviewers"), list) else None)
+        if saved_reviewers is not None:
+            # Reviewer choices belong to the repository, not one base/source draft.
+            self.selected_reviewers = list(saved_reviewers["reviewers"])
+        elif draft_matches:
+            # Migrate legacy draft reviewers without changing their Copilot default.
+            self.selected_reviewers = list(draft.get("reviewers", []))
+            if not any(login.casefold() == "copilot" for login in self.selected_reviewers):
+                self.selected_reviewers.append("copilot")
+        else:
+            self.selected_reviewers = ["copilot"]
+        self.special_reviewers = {
+            login for login in self.selected_reviewers if login.casefold() == "copilot"
+        }
         # Saved reviewer choices are only prefills. Reconnecting clears old
         # candidates and validation; Create will re-check them read-only.
         self.reviewers = []
@@ -1403,6 +1413,7 @@ class DesktopApp(tk.Tk):
                                    state="disabled", style="Accent.TButton")
         create_button.pack(side="right", padx=4)
         pom_suggestion = uses_pom_tag_suggestion(self.repo_info["repository"], branch)
+        refresh_suggestion = branch == "env-d1"
         pending = {"suggestion": pom_suggestion or branch in self.tag_suggestion_branches}
 
         def update_create_button(*_args):
@@ -1437,6 +1448,8 @@ class DesktopApp(tk.Tk):
         if pending["suggestion"]:
             suggestion_status.configure(text=("正在读取所选分支的 pom.xml… / Reading the selected branch's pom.xml…"
                                               if pom_suggestion else
+                                              "正在 Fetch 整个远端仓库的 Tag… / Fetching all origin tags…"
+                                              if refresh_suggestion else
                                               "正在读取整个远端仓库的 Tag… / Checking all origin tags…"))
 
             def suggestion_loaded(result):
@@ -1449,6 +1462,8 @@ class DesktopApp(tk.Tk):
                         tag_name.set(suggestion)
                     if result.get("source") == "pom":
                         message = "默认值来自所选分支的 pom.xml；创建前仍会检查重名 / Suggested from pom.xml; duplicates are checked"
+                    elif result.get("source") == "refreshed_tags":
+                        message = "已重新 Fetch 并按远端版本建议；创建前仍会检查重名 / Refreshed origin tags; duplicates are checked"
                     elif result.get("source") == "cached_tags":
                         message = "按上次同步的远端 Tag 建议；创建前会检查重名 / Suggested from last fetched tags; duplicates are checked"
                     else:
@@ -1471,6 +1486,7 @@ class DesktopApp(tk.Tk):
                 update_create_button()
 
             self._run_async(("读取分支 pom.xml 版本… / Reading branch pom.xml version…" if pom_suggestion else
+                             "Fetch 远端 Tag 并读取版本… / Fetching origin tag versions…" if refresh_suggestion else
                              "读取远端 Tag 版本… / Checking origin tag versions…"),
                             lambda: self.backend.suggest_tag_name(branch), suggestion_loaded,
                             on_error=suggestion_failed)
@@ -1533,10 +1549,7 @@ class DesktopApp(tk.Tk):
 
     def _compared(self, result):
         context = (self.repo_info["repository"], result.get("base"), result.get("source"))
-        if self.draft_context != context:
-            self.selected_reviewers = [login for login in self.selected_reviewers
-                                       if login.casefold() == "copilot"]
-            self.special_reviewers = set(self.selected_reviewers)
+        # Repository-scoped reviewer choices survive branch changes; validation does not.
         self.verified_reviewers.clear()
         self._render_selected_reviewers()
         self.comparison = result
