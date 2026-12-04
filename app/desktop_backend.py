@@ -694,6 +694,10 @@ class DesktopBackend:
             return {"suggestion": "", "matched_count": 0}
         prefix, suffix = rule["prefix"], rule["suffix"]
         version_pattern = re.compile(re.escape(prefix) + r"([0-9]+)" + re.escape(suffix))
+        refreshed = branch == "env-d1"
+        if refreshed:
+            # env-d1 suggestions must include tags created after the Tags page was loaded.
+            self.fetch_remote_tags()
         cached = self.tags_fresh and self._remote_tag_names is not None
         if cached:
             names = self._remote_tag_names
@@ -719,7 +723,7 @@ class DesktopBackend:
             raise DesktopBackendError("tag_suggestion_unavailable", "The next suggested version is not a valid Git tag name.")
         self._record("tags/suggest", "ok", "Checked origin tags for the configured version suggestion.")
         return {"suggestion": suggestion, "matched_count": len(versions),
-                "source": "cached_tags" if cached else "origin"}
+                "source": "refreshed_tags" if refreshed else ("cached_tags" if cached else "origin")}
 
     def create_remote_tag(self, branch, tag_name, *, confirmed=False):
         if confirmed is not True:
@@ -824,12 +828,15 @@ class DesktopBackend:
             settings = preferences_store.read_preferences(path)
         except preferences_store.PreferencesError as error:
             if error.code == "github_app_unconfigured":
-                return {"draft": {}, "branch_selection": None, "tag_rules": {}}
+                return {"draft": {}, "branch_selection": None, "reviewer_selection": None, "tag_rules": {}}
             raise DesktopBackendError(error.code, str(error)) from None
         draft = settings.get("desktop_pr_workflow", {})
         selection = next((item for item in settings.get("desktop_branch_selections", [])
                           if self.repository and item["repository"].casefold() == self.repository.casefold()), None)
+        reviewer_selection = next((item for item in settings.get("desktop_reviewer_selections", [])
+                                   if self.repository and item["repository"].casefold() == self.repository.casefold()), None)
         return {"draft": draft if isinstance(draft, dict) else {}, "branch_selection": selection,
+                "reviewer_selection": reviewer_selection,
                 "tag_rules": settings.get("desktop_tag_rules", {})}
 
     def remember_branch_selection(self, base, source):
@@ -870,14 +877,26 @@ class DesktopBackend:
             raise DesktopBackendError("preferences_invalid", "The saved PR settings contain invalid values.")
         if github_api.contains_secret(draft.get("title", "")) or github_api.contains_secret(draft.get("body", "")):
             raise DesktopBackendError("content_contains_secret", "Remove credential-like content before saving the draft.")
+        repository = draft.get("repository", "")
+        if not self.repository or repository.casefold() != self.repository.casefold():
+            raise DesktopBackendError(
+                "repository_unverified", "Connect the draft's repository before saving its reviewers.")
+        reviewer_selection = {"repository": self.repository,
+                              "reviewers": list(draft.get("reviewers", []))}
         path = preferences_store.install_path(__file__)
         try:
-            preferences_store.save_preferences({"desktop_pr_workflow": draft}, path)
+            preferences_store.save_preferences({
+                "desktop_pr_workflow": draft,
+                "desktop_reviewer_selections": [reviewer_selection],
+            }, path)
             saved = preferences_store.read_preferences(path)
         except preferences_store.PreferencesError as error:
             raise DesktopBackendError(error.code, str(error)) from None
-        self._record("settings/save", "ok", "Local PR settings saved without credentials.")
-        return {"draft": saved.get("desktop_pr_workflow", {})}
+        saved_reviewers = next((item for item in saved.get("desktop_reviewer_selections", [])
+                                if item["repository"].casefold() == self.repository.casefold()), None)
+        self._record("settings/save", "ok", "Local PR settings and repository reviewers saved without credentials.")
+        return {"draft": saved.get("desktop_pr_workflow", {}),
+                "reviewer_selection": saved_reviewers}
 
     def remember_local_repository_path(self, path):
         if not isinstance(path, str) or not path.strip() or len(path) > 4096:
