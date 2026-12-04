@@ -677,10 +677,13 @@ class DesktopBackend:
             version = (versions[0].text or "").strip()
             if "${" in version or not github_api._branch_valid(version):
                 raise ValueError
+            suggestion = version if version.startswith("v") else f"v{version}"
+            if not github_api._branch_valid(suggestion):
+                raise ValueError
         except (DesktopBackendError, ET.ParseError, ValueError):
             raise DesktopBackendError("tag_suggestion_unavailable", message) from None
         self._record("tags/suggest", "ok", "Read the selected branch project version from pom.xml.")
-        return {"suggestion": version, "matched_count": 0, "source": "pom"}
+        return {"suggestion": suggestion, "matched_count": 0, "source": "pom"}
 
     def suggest_tag_name(self, branch):
         if not self.fetched or branch not in {item["name"] for item in self.branches}:
