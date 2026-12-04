@@ -65,6 +65,7 @@ class DesktopApp(tk.Tk):
         self._workflow_sash_initialized = False
 
         self.repo_path = tk.StringVar()
+        self.origin_url = tk.StringVar()
         self.workspace_path = tk.StringVar()
         self.workspace_repositories = {}
         self.account = tk.StringVar(value="Not connected / 未连接")
@@ -87,6 +88,13 @@ class DesktopApp(tk.Tk):
         self.status = tk.StringVar(value="选择本地 GitHub 仓库，然后连接 / Select a local GitHub repository")
 
         self._build()
+        for box, selected, entry in ((self.base_box, self.base, self.base_search),
+                                     (self.source_box, self.source, self.source_search)):
+            selected.trace_add("write", lambda *_args, selection=selected, text=entry: text.set(selection.get()))
+            entry.trace_add("write", self._branch_input_changed)
+            box.bind("<<ComboboxSelected>>", lambda event, selection=selected: self._accept_branch_input(event.widget, selection))
+            box.bind("<Return>", lambda event, selection=selected: self._accept_branch_input(event.widget, selection))
+            box.bind("<Escape>", lambda _event, selection=selected, text=entry: self._cancel_branch_input(selection, text))
         self._drain_after_id = self.after(80, self._drain_events)
         self._restore_after_id = self.after(120, self.restore_last_repository_path)
         self._environment_check_after_id = self.after(200, self._check_environment_once)
@@ -145,40 +153,37 @@ class DesktopApp(tk.Tk):
         self.sign_out_button.grid(row=0, column=2, sticky="e")
 
         repo_frame = ttk.LabelFrame(root, text="当前仓库 / Selected repository", padding=8)
-        repo_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(10, 6))
+        repo_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 4))
         repo_frame.columnconfigure(0, weight=1)
         ttk.Label(repo_frame, textvariable=self.repo_path).grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.connect_button = ttk.Button(repo_frame, text="重新连接 / Reconnect", command=self.connect)
         self.connect_button.grid(row=0, column=1, padx=(4, 0))
         self.token_button = ttk.Button(repo_frame, text="使用 Token… / Use token…", command=self._enter_token)
         self.token_button.grid(row=0, column=2, padx=(6, 0))
+        self.origin_entry = ttk.Entry(repo_frame, textvariable=self.origin_url, state="readonly")
+        self.origin_entry.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        ttk.Label(repo_frame, text="远程地址 / Origin").grid(row=1, column=1, sticky="e")
+        ttk.Button(repo_frame, text="连接诊断 / Help", command=self._show_connection_help).grid(
+            row=1, column=2, sticky="ew", padx=(6, 0))
 
         branch_frame = ttk.LabelFrame(root, text="远程分支 / Remote branches", padding=8)
         branch_frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=6)
         branch_frame.columnconfigure(1, weight=1)
         branch_frame.columnconfigure(3, weight=1)
         ttk.Label(branch_frame, text="Base · 远程").grid(row=0, column=0, padx=(0, 5))
-        self.base_box = ttk.Combobox(branch_frame, textvariable=self.base, state="readonly")
+        self.base_box = ttk.Combobox(branch_frame, textvariable=self.base_search, state="disabled")
         self.base_box.grid(row=0, column=1, sticky="ew", padx=(0, 16))
         ttk.Label(branch_frame, text="Source · 远程").grid(row=0, column=2, padx=(0, 5))
-        self.source_box = ttk.Combobox(branch_frame, textvariable=self.source, state="readonly")
+        self.source_box = ttk.Combobox(branch_frame, textvariable=self.source_search, state="disabled")
         self.source_box.grid(row=0, column=3, sticky="ew", padx=(0, 8))
         self.compare_button = ttk.Button(branch_frame, text="比较 / Compare", command=self.compare, state="disabled")
         self.compare_button.grid(row=0, column=4)
         self.fetch_button = ttk.Button(branch_frame, text="Fetch origin / 同步远程", command=self.fetch_remote, state="disabled")
         self.fetch_button.grid(row=0, column=5, padx=(6, 0))
-        ttk.Label(branch_frame, text="搜索远程 Base").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        self.base_search_entry = ttk.Entry(branch_frame, textvariable=self.base_search)
-        self.base_search_entry.grid(row=1, column=1, sticky="ew", padx=(0, 16), pady=(6, 0))
-        ttk.Label(branch_frame, text="搜索远程 Source").grid(row=1, column=2, sticky="w", pady=(6, 0))
-        self.source_search_entry = ttk.Entry(branch_frame, textvariable=self.source_search)
-        self.source_search_entry.grid(row=1, column=3, sticky="ew", padx=(0, 8), pady=(6, 0))
-        ttk.Label(branch_frame, textvariable=self.base_search_count).grid(row=2, column=1, sticky="e")
-        ttk.Label(branch_frame, textvariable=self.source_search_count).grid(row=2, column=3, sticky="e")
-        self.base_box.bind("<<ComboboxSelected>>", self._branch_selection_changed)
-        self.source_box.bind("<<ComboboxSelected>>", self._branch_selection_changed)
-        self.base_search.trace_add("write", lambda *_args: self._filter_branch_options())
-        self.source_search.trace_add("write", lambda *_args: self._filter_branch_options())
+        ttk.Label(branch_frame, textvariable=self.base_search_count).grid(row=1, column=1, sticky="e", padx=(0, 16))
+        ttk.Label(branch_frame, textvariable=self.source_search_count).grid(row=1, column=3, sticky="e", padx=(0, 8))
+        ttk.Label(branch_frame, text="输入筛选 · Enter 确认 / Type to filter · Enter to select").grid(
+            row=1, column=4, columnspan=2, sticky="e")
 
         notebook = ttk.Notebook(root)
         self.notebook = notebook
@@ -570,10 +575,15 @@ class DesktopApp(tk.Tk):
             self.status.set("先选择本地仓库文件夹 / Choose a local repository folder first")
             return
 
+        origin_url = ""
+
         def work():
+            nonlocal origin_url
             try:
+                description = self.backend.describe_repository(path)
+                origin_url = description.get("origin_url", "")
                 if token is not None:
-                    identity = self.backend.describe_repository(path)["repository"]
+                    identity = description["repository"]
                     info = self.backend.connect_repository(path, token=token, expected_repository=identity)
                     try:
                         self.backend.save_repository_credential()
@@ -592,7 +602,7 @@ class DesktopApp(tk.Tk):
                                               "github_auth_failed", "github_access_denied", "github_sso_required"):
                             raise
                         helper_error = error
-                        identity = self.backend.describe_repository(path)["repository"]
+                        identity = description["repository"]
                     try:
                         saved_info = self.backend.connect_saved_repository(path, expected_repository=identity)
                         storage_unavailable = False
@@ -617,22 +627,43 @@ class DesktopApp(tk.Tk):
                     fetch_error = error.message
                 branches = self.backend.load_branches()
                 settings = self.backend.load_settings()
-                return (info, branches, settings.get("draft", {}), fetch, fetch_error,
+                return ({**info, "origin_url": origin_url}, branches, settings.get("draft", {}), fetch, fetch_error,
                         settings.get("branch_selection"), settings.get("reviewer_selection"),
                         settings.get("tag_rules", {}))
             except Exception:
                 self.backend.sign_out()
                 raise
 
-        self._run_async("读取本地 origin、Git 凭据和远程分支… / Connecting and loading remote branches…", work,
-                        self._connected, on_error=self._connect_failed)
+        def failed(error):
+            self.origin_url.set(origin_url)
+            self._connect_failed(error, manual_token=token is not None)
 
-    def _connect_failed(self, error):
-        if error.code not in ("credential_missing", "credential_invalid", "github_auth_failed"):
-            self.status.set(error.message)
+        self._run_async("读取本地 origin、Git 凭据和远程分支… / Connecting and loading remote branches…", work,
+                        self._connected, on_error=failed)
+
+    def _connect_failed(self, error, *, manual_token=False):
+        if manual_token or error.code not in ("credential_missing", "credential_invalid", "github_auth_failed"):
+            self.status.set(f"{error.message} · 见连接诊断 / See Connection Help")
             return
         self.status.set("Git 凭据无效或缺失，请输入另一账号的 PAT（不会覆盖无关仓库凭据） / Enter this repository's PAT")
         self._enter_token()
+
+    def _show_connection_help(self):
+        messagebox.showinfo(
+            "连接诊断 / Connection Help",
+            "1. 在该仓库所在的 Windows 或 WSL 终端运行 git remote get-url origin，核对地址。\n"
+            "   Run git remote get-url origin in the repository’s Windows or WSL terminal.\n"
+            "   显式 ssh.github.com:443 或 SSH 主机别名不受支持；请用标准 GitHub.com origin。\n"
+            "   For SSH on port 443, keep a standard GitHub.com origin and configure the SSH client.\n\n"
+            "2. Token 连接失败：检查有效期、目标仓库授权和组织审批/SSO。\n"
+            "   PAT rejected: check expiry, repository access and organization approval/SSO.\n\n"
+            "3. 已连接但 Fetch 失败：未手输或保存 PAT 时，SSH origin 使用 Git 的 SSH 配置。\n"
+            "   用 git ls-remote origin HEAD 检查读取权限；SSH 可另用 ssh -T git@github.com。\n"
+            "   A manual or app-saved PAT uses HTTPS for standard GitHub SSH origins; check HTTPS access on port 443.\n"
+            "   手输或应用保存的 PAT 会对标准 GitHub SSH origin 改走 HTTPS，检查 443 端口是否可达。\n\n"
+            "详细排查见 docs/操作说明.md / See docs/操作说明.md for details.",
+            parent=self,
+        )
 
     def _enter_token(self):
         if not self.repo_path.get().strip() or self.busy:
@@ -653,6 +684,7 @@ class DesktopApp(tk.Tk):
 
     def _connected(self, result):
         info, branches, draft, _fetch, fetch_error, branch_selection, reviewer_selection, tag_rules = result
+        self.origin_url.set(info.get("origin_url", ""))
         self.tag_load_pending = False
         self._apply_tag_rules(tag_rules, info["repository"])
         names = [item["name"] for item in branches]
@@ -662,8 +694,6 @@ class DesktopApp(tk.Tk):
         self.workflow_name.set(default_workflow_name(info["repository"]))
         self.remote_fresh = not bool(fetch_error)
         self.tags_fresh = bool(_fetch and _fetch.get("tags_fresh"))
-        self.base_search.set("")
-        self.source_search.set("")
         self._filter_branch_options()
         repo_key = info["repository"].casefold()
         saved = (branch_selection if isinstance(branch_selection, dict)
@@ -1537,7 +1567,7 @@ class DesktopApp(tk.Tk):
         messagebox.showwarning("分支选择未保存 / Branches not saved", error.message, parent=self)
 
     def compare(self):
-        if not self.repo_info or not self.remote_fresh or self.busy:
+        if not self.repo_info or not self.remote_fresh or self.busy or self._branch_input_pending():
             return
         base, source = self._selected_remote_branch(self.base), self._selected_remote_branch(self.source)
         if not base or not source or base == source or base not in self.remote_branches or source not in self.remote_branches:
@@ -1745,6 +1775,8 @@ class DesktopApp(tk.Tk):
         self.patch.configure(state="disabled")
 
     def search_reviewers(self):
+        if not self.repo_info or self.busy:
+            return
         query = self.query.get().strip()
         if not query:
             self.status.set("请输入审核人搜索词 / Enter a reviewer search query")
@@ -2020,6 +2052,8 @@ class DesktopApp(tk.Tk):
 
     def _clear_repository_state(self, *, keep_path=False):
         self.backend.sign_out()
+        if not keep_path:
+            self.origin_url.set("")
         self.repo_info = None
         self.remote_fresh = False
         self.tags_fresh = False
@@ -2047,8 +2081,6 @@ class DesktopApp(tk.Tk):
         self.draft_context = None
         self.base.set("")
         self.source.set("")
-        self.base_search.set("")
-        self.source_search.set("")
         self.base_box.configure(values=())
         self.source_box.configure(values=())
         self.base_search_count.set("0")
@@ -2067,14 +2099,43 @@ class DesktopApp(tk.Tk):
             self.repo_path.set("")
         self._update_controls()
 
+    def _branch_input_changed(self, *_args):
+        self._filter_branch_options()
+        self._update_controls()
+
+    def _branch_input_pending(self):
+        return self.base_search.get() != self.base.get() or self.source_search.get() != self.source.get()
+
+    def _accept_branch_input(self, box, selected):
+        if not self.repo_info or self.busy:
+            return "break"
+        text = box.get().strip()
+        matches = box["values"]
+        exact = text if text.startswith("origin/") else f"origin/{text}"
+        if exact not in matches:
+            if not text or len(matches) != 1:
+                self.status.set("请选择匹配的远程分支 / Select a matching remote branch")
+                return "break"
+            exact = matches[0]
+        previous = selected.get()
+        selected.set(exact)
+        if exact != previous:
+            self._branch_selection_changed()
+        return "break"
+
+    @staticmethod
+    def _cancel_branch_input(selected, text):
+        text.set(selected.get())
+        return "break"
+
     def _filter_branch_options(self):
         def filter_values(query):
             term = query.strip().casefold()
             return [f"origin/{name}" for name in self.remote_branches
                     if not term or term in name.casefold() or term in f"origin/{name}".casefold()]
 
-        base_matches = filter_values(self.base_search.get())
-        source_matches = filter_values(self.source_search.get())
+        base_matches = filter_values("" if self.base_search.get() == self.base.get() else self.base_search.get())
+        source_matches = filter_values("" if self.source_search.get() == self.source.get() else self.source_search.get())
         self.base_box.configure(values=base_matches)
         self.source_box.configure(values=source_matches)
         total = len(self.remote_branches)
@@ -2131,7 +2192,7 @@ class DesktopApp(tk.Tk):
                     and isinstance(self.comparison.get("ahead_by"), int)
                     and self.comparison["ahead_by"] > 0 and self.inspection
                     and not self.inspection.get("exists") and self.title_var.get().strip()
-                    and not self.busy)
+                    and not self.busy and not self._branch_input_pending())
 
     def _can_create(self):
         return bool(self._can_start_create()
@@ -2142,6 +2203,8 @@ class DesktopApp(tk.Tk):
             return "正在执行其他操作，请稍候 / Another operation is in progress; wait for it to finish."
         if not self.repo_info:
             return "请先连接仓库 / Connect a repository first."
+        if self._branch_input_pending():
+            return "请先确认分支，或按 Esc 取消筛选 / Select a branch or press Esc to cancel filtering."
         if not self.comparison:
             return "请先比较 Base 和 Source / Compare Base and Source first."
         if not self.comparison.get("complete"):
@@ -2167,22 +2230,20 @@ class DesktopApp(tk.Tk):
         self.connect_button.configure(state="normal" if self.repo_path.get() and not self.busy else "disabled")
         self.token_button.configure(state="normal" if self.repo_path.get() and not self.busy else "disabled")
         self.sign_out_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
-        branch_state = "readonly" if self.repo_info and not self.busy else "disabled"
-        self.base_box.configure(state=branch_state)
-        self.source_box.configure(state=branch_state)
         search_state = "normal" if self.repo_info and not self.busy else "disabled"
-        self.base_search_entry.configure(state=search_state)
-        self.source_search_entry.configure(state=search_state)
+        self.base_box.configure(state=search_state)
+        self.source_box.configure(state=search_state)
+        branch_input_pending = self._branch_input_pending()
         base = self._selected_remote_branch(self.base)
         source = self._selected_remote_branch(self.source)
         self.compare_button.configure(
             state="normal" if self.repo_info and self.remote_fresh and not self.busy
-            and base and source and base != source and base in self.remote_branches
+            and not branch_input_pending and base and source and base != source and base in self.remote_branches
             and source in self.remote_branches else "disabled")
-        self.reviewer_search_button.configure(state="normal" if self.comparison and not self.busy else "disabled")
+        self.reviewer_search_button.configure(state=search_state)
         self.reviewer_add_button.configure(state="normal" if self.reviewers and not self.busy else "disabled")
         self.reviewer_remove_button.configure(state="normal" if self.selected_reviewers and not self.busy else "disabled")
-        self.save_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
+        self.save_button.configure(state="normal" if self.repo_info and not self.busy and not branch_input_pending else "disabled")
         self.fetch_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
         self.tag_refresh_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
         tag_search_state = "normal" if self.repo_info and self.tags_fresh and not self.busy else "disabled"
@@ -2208,7 +2269,7 @@ class DesktopApp(tk.Tk):
         self.workflow_related_checkbox.configure(
             state="normal" if workflow_ready and selected_row
             and (selected_row.get("branches") or {}).get("related_count", 0) else "disabled")
-        can_inspect = bool(self.comparison and self.comparison.get("complete") and not self.busy)
+        can_inspect = bool(self.comparison and self.comparison.get("complete") and not self.busy and not branch_input_pending)
         self.inspect_button.configure(state="normal" if can_inspect else "disabled")
         can_start_create = self._can_start_create()
         self.create_button.configure(state="normal" if can_start_create else "disabled")
