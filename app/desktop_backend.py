@@ -59,6 +59,8 @@ def _repository_from_remote(remote):
     """Return canonical repository and HTTPS credential URL, without echoing URL."""
     owner = name = None
     try:
+        if re.search(r"[\x00-\x20\x7f]", remote):
+            raise ValueError
         if remote.startswith(("https://", "http://", "ssh://")):
             parsed = urlsplit(remote)
             host = (parsed.hostname or "").lower()
@@ -234,7 +236,8 @@ class DesktopBackend:
         root = Path(_git_output(selected, "rev-parse", "--show-toplevel")).resolve()
         remote = _git_output(root, "remote", "get-url", "origin")
         repository, _credential_url = _repository_from_remote(remote)
-        return {"repository": repository, "root": str(root)}
+        return {"repository": repository, "root": str(root),
+                "origin_url": github_api.redact_text(unquote(remote))}
 
     def connect_repository(self, path, *, token=None, expected_repository=None):
         self.sign_out()
@@ -259,7 +262,10 @@ class DesktopBackend:
                 token, "GET", f"/repos/{repository.split('/')[0]}/{repository.split('/')[1]}")
         except github_api.APIError as error:
             if error.code == "github_auth_failed":
-                message = "GitHub rejected the Git credential. Refresh it with your Git credential helper, then reconnect."
+                if supplied:
+                    message = "GitHub rejected this PAT. Check whether it is valid, expired or revoked."
+                else:
+                    message = "GitHub rejected the Git credential. Refresh it with your Git credential helper, then reconnect."
             elif error.code in ("github_access_denied", "github_sso_required"):
                 message = "This Git credential cannot access the selected repository through the GitHub API. Check repository permissions or organization approval."
             else:
@@ -382,6 +388,8 @@ class DesktopBackend:
             ("url.https://github.com/.insteadOf", "github.com:"),
             ("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
             ("url.https://github.com/.insteadOf", "ssh://github.com/"),
+            ("url.https://github.com/.insteadOf", "ssh://git@github.com:22/"),
+            ("url.https://github.com/.insteadOf", "ssh://github.com:22/"),
         ]
         env = {"GIT_CONFIG_COUNT": str(len(settings))}
         for index, (key, value) in enumerate(settings):
@@ -408,8 +416,9 @@ class DesktopBackend:
             after = self._remote_ref_map()
         except DesktopBackendError:
             self._record("fetch", "error", f"Repository {self.repository}: Git fetch failed; raw Git output was suppressed.")
-            raise DesktopBackendError(
-                "git_fetch_failed", "Git fetch failed. Check the origin and configured Git credential helper.") from None
+            hint = ("Check HTTPS access and the PAT's Contents permission." if self.manual_token else
+                    "Check the origin and Git's SSH or HTTPS access in the repository's terminal.")
+            raise DesktopBackendError("git_fetch_failed", f"Git fetch failed. {hint} See Connection Help.") from None
         added = set(after) - set(before)
         updated = {name for name in set(after) & set(before) if after[name] != before[name]}
         self.branches = [{"name": name, "sha": sha}
