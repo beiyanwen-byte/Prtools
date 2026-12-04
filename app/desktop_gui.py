@@ -1414,7 +1414,7 @@ class DesktopApp(tk.Tk):
         create_button.pack(side="right", padx=4)
         pom_suggestion = uses_pom_tag_suggestion(self.repo_info["repository"], branch)
         refresh_suggestion = branch == "env-d1"
-        pending = {"suggestion": pom_suggestion or branch in self.tag_suggestion_branches}
+        pending = {"suggestion": pom_suggestion or refresh_suggestion or branch in self.tag_suggestion_branches}
 
         def update_create_button(*_args):
             if dialog.winfo_exists():
