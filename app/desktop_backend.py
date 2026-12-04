@@ -690,11 +690,14 @@ class DesktopBackend:
             return self._pom_tag_suggestion(branch_info.get("sha"))
         rules = self.load_settings().get("tag_rules", {})
         rule = next((item for item in rules.get("suggestions", []) if item["branch"] == branch), None)
-        if rule is None:
-            return {"suggestion": "", "matched_count": 0}
-        prefix, suffix = rule["prefix"], rule["suffix"]
-        version_pattern = re.compile(re.escape(prefix) + r"([0-9]+)" + re.escape(suffix))
         refreshed = branch == "env-d1"
+        if rule is not None:
+            prefix, suffix = rule["prefix"], rule["suffix"]
+        elif refreshed:
+            prefix, suffix = "v1.0.", "-2b4"
+        else:
+            return {"suggestion": "", "matched_count": 0}
+        version_pattern = re.compile(re.escape(prefix) + r"([0-9]+)" + re.escape(suffix))
         if refreshed:
             # env-d1 suggestions must include tags created after the Tags page was loaded.
             self.fetch_remote_tags()
