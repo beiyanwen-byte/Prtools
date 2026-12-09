@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import fnmatch
-from datetime import datetime
+from datetime import datetime, timezone
 import queue
+import re
 import threading
 from pathlib import Path
 import webbrowser
@@ -21,6 +22,19 @@ except (ImportError, OSError):
 from desktop_backend import DesktopBackendError, default_workflow_name, uses_pom_tag_suggestion
 from desktop_client import DesktopBackendClient
 from environment_check import run_environment_check
+
+
+WORKFLOW_ENVIRONMENTS = ((None, "全部 / All"), ("d1", "D1"), ("t1", "T1"))
+WORKFLOW_STATUSES = ("仅成功 / Succeeded", "全部状态 / All statuses")
+WORKFLOW_SELECT_RUN = "选择运行查看详情 / Select a run to view details"
+WORKFLOW_NO_MATCH = "已加载记录无匹配 / No match in loaded records"
+WORKFLOW_EMPTY = "没有可显示的 Tag 运行记录 / No matching tag runs"
+WORKFLOW_JOB_FAILURES = ("failure", "cancelled", "timed_out", "action_required", "startup_failure")
+WORKFLOW_JOB_TERMINAL = (*WORKFLOW_JOB_FAILURES, "success", "skipped", "neutral", "stale")
+WORKFLOW_JOB_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 
 
 class DesktopApp(tk.Tk):
@@ -41,6 +55,12 @@ class DesktopApp(tk.Tk):
         self.workflow_has_more = False
         self.workflow_rows = []
         self.workflow_refreshed_at = ""
+        self._workflow_visible_ids = set()
+        self._workflow_environment_options = WORKFLOW_ENVIRONMENTS
+        self._workflow_environment = None
+        self._workflow_all_statuses = False
+        self._workflow_snapshot_notices = ()
+        self._workflow_load_error = False
         self._workflow_selected_index = None
         self._pending_workflow_approval_row = None
         self.comparison = None
@@ -255,7 +275,8 @@ class DesktopApp(tk.Tk):
         self.tag_result.grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
         workflow_tab.columnconfigure(0, weight=1)
-        workflow_tab.rowconfigure(1, weight=1)
+        # Keep space for the tree headings, three rows, and its scrollbar.
+        workflow_tab.rowconfigure(1, weight=1, minsize=112)
         workflow_header = ttk.Frame(workflow_tab)
         workflow_header.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         workflow_header.columnconfigure(0, weight=1)
@@ -269,6 +290,19 @@ class DesktopApp(tk.Tk):
         self.workflow_more_button = ttk.Button(workflow_header, text="加载更多 / Load more",
                                                command=lambda: self.load_workflow_tags(reset=False))
         self.workflow_more_button.grid(row=0, column=3, padx=(6, 0))
+        workflow_filters = ttk.Frame(workflow_header)
+        workflow_filters.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        ttk.Label(workflow_filters, text="环境 / Env").pack(side="left")
+        self.workflow_environment_box = ttk.Combobox(workflow_filters, width=24, state="readonly",
+                                                     values=[label for _, label in WORKFLOW_ENVIRONMENTS])
+        self.workflow_environment_box.current(0)
+        self.workflow_environment_box.pack(side="left", padx=(4, 12))
+        ttk.Label(workflow_filters, text="状态 / Status").pack(side="left")
+        self.workflow_status_box = ttk.Combobox(workflow_filters, width=18, state="readonly", values=WORKFLOW_STATUSES)
+        self.workflow_status_box.current(0)
+        self.workflow_status_box.pack(side="left", padx=(4, 0))
+        self.workflow_environment_box.bind("<<ComboboxSelected>>", self._workflow_environment_changed)
+        self.workflow_status_box.bind("<<ComboboxSelected>>", self._workflow_status_changed)
         workflow_panes = ttk.Panedwindow(workflow_tab, orient="horizontal")
         workflow_panes.grid(row=1, column=0, sticky="nsew")
         self.workflow_panes = workflow_panes
@@ -281,18 +315,29 @@ class DesktopApp(tk.Tk):
             workflow_list_frame, columns=("state", "environment", "time", "run"),
             selectmode="browse", style="Desk.Treeview")
         self.workflow_list.heading("#0", text="Tag / ref")
-        self.workflow_list.column("#0", width=110, stretch=False)
+        self.workflow_list.column("#0", width=110, minwidth=90, stretch=True)
         for column, title, width in (
-                ("state", "状态 / Status", 90), ("environment", "Env / 部署", 110),
-                ("time", "更新时间 / Updated", 120), ("run", "Run", 55)):
+                ("state", "状态 / Status", 130), ("environment", "Env / 部署", 110),
+                ("time", "创建时间 / Created", 155), ("run", "Run", 75)):
             self.workflow_list.heading(column, text=title)
-            self.workflow_list.column(column, width=width, stretch=column == "environment")
+            self.workflow_list.column(column, width=width, minwidth=100 if column == "environment" else width,
+                                      stretch=column == "environment")
         self.workflow_list.grid(row=0, column=0, sticky="nsew")
         workflow_scroll = ttk.Scrollbar(workflow_list_frame, orient="vertical", command=self.workflow_list.yview)
         workflow_scroll.grid(row=0, column=1, sticky="ns")
-        self.workflow_list.configure(yscrollcommand=workflow_scroll.set)
+        workflow_xscroll = ttk.Scrollbar(workflow_list_frame, orient="horizontal", command=self.workflow_list.xview)
+        workflow_xscroll.grid(row=1, column=0, sticky="ew")
+        self.workflow_list.configure(yscrollcommand=workflow_scroll.set, xscrollcommand=workflow_xscroll.set)
         self.workflow_list.tag_configure("has_failures", foreground="#b42318")
         self.workflow_list.bind("<<TreeviewSelect>>", self._workflow_selected)
+        # Native selection first, then authorize only from direct list input;
+        # deferred <<TreeviewSelect>> events are render-only.
+        intent_tag = "WorkflowApprovalIntent"
+        widget, tree_class, *other_tags = self.workflow_list.bindtags()
+        self.workflow_list.bindtags((widget, tree_class, intent_tag, *other_tags))
+        self.workflow_list.bind_class(intent_tag, "<Button-1>", self._workflow_mouse_selected)
+        for key in ("Up", "Down", "space", "Return"):
+            self.workflow_list.bind_class(intent_tag, f"<KeyPress-{key}>", self._workflow_key_selected)
         workflow_detail = ttk.LabelFrame(workflow_panes, text="运行详情 / Run details", padding=8)
         workflow_panes.add(workflow_detail, weight=2)
         workflow_detail.rowconfigure(0, weight=1)
@@ -324,9 +369,27 @@ class DesktopApp(tk.Tk):
         self.workflow_open_button = ttk.Button(workflow_actions, text="在 GitHub 查看 / Open on GitHub",
                                                command=self._open_workflow_run)
         self.workflow_open_button.grid(row=0, column=1, sticky="e")
-        self._set_workflow_detail_message("选择运行查看详情 / Select a run to view details")
-        self.workflow_result = ttk.Label(workflow_tab, text="打开页面时加载 / Loaded when opened", wraplength=800)
-        self.workflow_result.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        self._set_workflow_detail_message(WORKFLOW_SELECT_RUN)
+        workflow_footer = ttk.Frame(workflow_tab)
+        workflow_footer.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        workflow_footer.columnconfigure(0, weight=1)
+        footer_canvas = tk.Canvas(workflow_footer, height=1, width=1, highlightthickness=0, borderwidth=0)
+        footer_canvas.grid(row=0, column=0, sticky="ew")
+        footer_scroll = ttk.Scrollbar(workflow_footer, orient="vertical", command=footer_canvas.yview)
+        footer_scroll.grid(row=0, column=1, sticky="ns")
+        footer_canvas.configure(yscrollcommand=footer_scroll.set)
+        self.workflow_result = ttk.Label(footer_canvas, text="打开页面时加载 / Loaded when opened", justify="left")
+        # Keep the footer's requested height independent of wrapped notices.
+        # Longer messages remain readable via the footer scrollbar.
+        footer_canvas.configure(height=4 * self.workflow_result.winfo_reqheight())
+        footer_window = footer_canvas.create_window(0, 0, anchor="nw", window=self.workflow_result)
+
+        def resize_workflow_footer(event):
+            footer_canvas.itemconfigure(footer_window, width=event.width)
+            self.workflow_result.configure(wraplength=max(1, event.width))
+
+        footer_canvas.bind("<Configure>", resize_workflow_footer)
+        self.workflow_result.bind("<Configure>", lambda _event: footer_canvas.configure(scrollregion=footer_canvas.bbox("all")))
 
         commits_tab.columnconfigure(0, weight=1)
         commits_tab.rowconfigure(1, weight=1)
@@ -803,7 +866,7 @@ class DesktopApp(tk.Tk):
         self.tags_fresh = False
         self.tag_load_pending = False
         self._invalidate_selection()
-        self._reset_workflow_view()
+        self._reset_workflow_view(preserve_filters=True)
         self.tag_result.configure(text="正在刷新；旧数据已过期 / Refreshing; previous data is stale")
 
         def work():
@@ -829,7 +892,7 @@ class DesktopApp(tk.Tk):
         if not preserve_tags:
             self.branch_tag_data = []
             self._render_branch_tags()
-        self._reset_workflow_view()
+        self._reset_workflow_view(preserve_filters=True)
         self.comparison = None
         self.inspection = None
         self.files.delete(*self.files.get_children())
@@ -858,7 +921,7 @@ class DesktopApp(tk.Tk):
         self.tags_fresh = False
         self.tag_load_pending = False
         self._invalidate_selection()
-        self._reset_workflow_view()
+        self._reset_workflow_view(preserve_filters=True)
         self.tag_result.configure(text="正在刷新；旧数据已过期 / Refreshing; previous data is stale")
 
         def work():
@@ -983,18 +1046,28 @@ class DesktopApp(tk.Tk):
             self._bind_workflow_detail_scroll(label)
             self._workflow_detail_labels.append(label)
 
-    def _reset_workflow_view(self):
-        self.workflow_loaded = False
-        self.workflow_load_pending = False
-        self.workflow_has_more = False
+    def _clear_workflow_rows(self):
+        self.workflow_list.delete(*(str(index) for index in range(len(self.workflow_rows))))
         self.workflow_rows = []
-        self.workflow_refreshed_at = ""
+        self._workflow_visible_ids.clear()
         self._workflow_selected_index = None
         self._pending_workflow_approval_row = None
         self.workflow_show_related.set(False)
-        self.workflow_list.delete(*self.workflow_list.get_children())
-        self._set_workflow_detail_message("选择运行查看详情 / Select a run to view details")
-        self.workflow_result.configure(text="打开页面时加载 / Loaded when opened")
+
+    def _reset_workflow_view(self, *, preserve_filters=False):
+        self.workflow_loaded = False
+        self.workflow_load_pending = False
+        self.workflow_has_more = False
+        self.workflow_refreshed_at = ""
+        self._workflow_snapshot_notices = ()
+        self._workflow_load_error = False
+        self._clear_workflow_rows()
+        if not preserve_filters:
+            self._workflow_environment = None
+            self._workflow_all_statuses = False
+        self._rebuild_workflow_environments()
+        self._workflow_selected()
+        self._render_workflow_result()
 
     def _queue_workflow_load(self):
         if not self.repo_info or self.workflow_loaded:
@@ -1007,6 +1080,8 @@ class DesktopApp(tk.Tk):
         if not self.repo_info:
             self.workflow_result.configure(text="先连接仓库 / Connect a repository first")
             return
+        if not reset and not (self.workflow_loaded and self.workflow_has_more):
+            return
         if self.busy:
             if reset:
                 self.workflow_load_pending = True
@@ -1018,10 +1093,10 @@ class DesktopApp(tk.Tk):
             self.workflow_name.set(workflow_name)
         self._run_async("读取 Workflow Tag 和部署状态… / Loading workflow tags and deployments…",
                         lambda: self.backend.list_workflow_tag_runs(reset=reset, workflow_name=workflow_name),
-                        lambda result: self._workflow_tags_loaded(result, reset=reset,
-                                                                   update_status=update_status),
-                        on_error=lambda error: self._workflow_load_failed(
-                            error, update_status=update_status),
+                         lambda result: self._workflow_tags_loaded(result, reset=reset,
+                                                                    update_status=update_status),
+                         on_error=lambda error: self._workflow_load_failed(
+                             error, reset=reset, update_status=update_status),
                         update_status=update_status)
 
     @staticmethod
@@ -1035,11 +1110,11 @@ class DesktopApp(tk.Tk):
                 group = "success"
             elif state in ("waiting", "in_progress"):
                 group = "pending"
-            elif state in ("failure", "cancelled", "timed_out", "action_required", "startup_failure"):
+            elif state in WORKFLOW_JOB_FAILURES:
                 group = "failed"
             else:
                 group = "other"
-            groups[group].append((label, state))
+            groups[group].append((label, state, job))
         # Put real failures ahead of cancellations so the most actionable
         # environment stays visible in the width-limited summary column.
         groups["failed"].sort(key=lambda item: item[1] == "cancelled")
@@ -1071,90 +1146,267 @@ class DesktopApp(tk.Tk):
         except (ValueError, AttributeError, OSError):
             return value or "—"
 
+    @staticmethod
+    def _workflow_job_instant(value):
+        if isinstance(value, str) and len(value) <= 64 and WORKFLOW_JOB_TIMESTAMP.fullmatch(value):
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+            except (ValueError, OverflowError):
+                pass
+        return None
+
+    @classmethod
+    def _workflow_job_time(cls, job):
+        state = job.get("state")
+        if state == "success":
+            sync = cls._workflow_job_instant(job.get("sync_completed_at"))
+            if sync is not None:
+                return sync, "Argo 同步与健康检查 / Argo sync & health"
+        if state in WORKFLOW_JOB_TERMINAL:
+            end = cls._workflow_job_instant(job.get("completed_at"))
+            if end is not None:
+                return end, "Job 完成 / Job completion"
+        return None, ""
+
+    @staticmethod
+    def _workflow_display_job_time(instant):
+        if instant is not None:
+            try:
+                local = instant.astimezone()
+                return f"{local.year:04d}-{local:%m-%d %H:%M} {local.strftime('%z')[:5]}"
+            except (ValueError, OverflowError, OSError):
+                pass
+        return "—"
+
+    @staticmethod
+    def _workflow_job_environments(job):
+        name = job.get("environment")
+        if not isinstance(name, str) or not name.strip():
+            return ()
+        name = name.strip()
+        segment = next((part.strip() for part in reversed(name.split("/")) if part.strip()), "")
+        return (name, segment) if segment else (name,)
+
+    def _rebuild_workflow_environments(self):
+        dynamic = {}
+        reserved = {key for key, _ in WORKFLOW_ENVIRONMENTS}
+        for row in self.workflow_rows:
+            if row.get("jobs_error"):
+                continue
+            for job in row.get("jobs", []):
+                for name in self._workflow_job_environments(job):
+                    if name.casefold() not in reserved:
+                        dynamic.setdefault(name.casefold(), name)
+        key = self._workflow_environment
+        if key not in reserved and key not in dynamic:
+            dynamic[key] = self.workflow_environment_box.get()
+        # Tk's readonly entry resolves labels to indices, so keep each distinct
+        # even if a real environment happens to have the translated All label.
+        labels = {label for _, label in WORKFLOW_ENVIRONMENTS}
+        options = list(WORKFLOW_ENVIRONMENTS)
+        for identity, label in sorted(dynamic.items()):
+            while label in labels:
+                label += " (Env)"
+            labels.add(label)
+            options.append((identity, label))
+        self._workflow_environment_options = options
+        self.workflow_environment_box.configure(values=[label for _, label in options])
+        self.workflow_environment_box.current(next(i for i, (identity, _) in enumerate(options) if identity == key))
+        self.workflow_status_box.current(int(self._workflow_all_statuses))
+
+    def _workflow_environment_changed(self, _event=None):
+        index = self.workflow_environment_box.current()
+        if index < 0:
+            return
+        key, _label = self._workflow_environment_options[index]
+        if key == self._workflow_environment:
+            return
+        self._workflow_environment = key
+        self._workflow_all_statuses = False
+        self.workflow_status_box.current(0)
+        self._project_workflow_rows()
+
+    def _workflow_status_changed(self, _event=None):
+        if self._workflow_environment is not None:
+            self._workflow_all_statuses = self.workflow_status_box.current() == 1
+            self._project_workflow_rows()
+
+    def _workflow_representative_job(self, row):
+        if row.get("jobs_error"):
+            return None, None
+        representative, latest = None, None
+        for job in row.get("jobs", []):
+            if not self._workflow_all_statuses and job.get("state") != "success":
+                continue
+            if not any(self._workflow_environment == name.casefold() for name in self._workflow_job_environments(job)):
+                continue
+            instant, _ = self._workflow_job_time(job)
+            if representative is None or (instant is not None and (latest is None or instant > latest)):
+                representative, latest = job, instant
+        return representative, latest
+
+    @staticmethod
+    def _workflow_run_identity(row):
+        return row.get("tag"), row.get("id"), row.get("run_attempt", 1)
+
     def _workflow_tags_loaded(self, result, *, reset, update_status=True):
         self.workflow_load_pending = False
-        rows = result.get("runs", [])
+        rows = result.get("runs", []) if isinstance(result, dict) else None
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             self._workflow_load_failed(
                 DesktopBackendError("workflow_invalid", "Invalid workflow data returned by backend."),
-                update_status=update_status)
+                reset=reset, update_status=update_status)
             return
+        restore = None
         if reset:
-            self.workflow_rows = []
-            self.workflow_list.delete(*self.workflow_list.get_children())
-            self._workflow_selected_index = None
-            self._pending_workflow_approval_row = None
-            self.workflow_show_related.set(False)
+            _, selected_row = self._workflow_visible_selection()
+            if selected_row is not None:
+                restore = self._workflow_run_identity(selected_row)
+            self._clear_workflow_rows()
             self.workflow_refreshed_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
         self.workflow_loaded = True
+        self._workflow_load_error = False
         self.workflow_has_more = bool(result.get("has_more"))
+        self._workflow_snapshot_notices = tuple(message for condition, message in (
+            (result.get("scan_limited"), "已达到历史扫描上限 / History scan limit reached."),
+            (result.get("warning"), "部分历史加载失败，可继续重试 / Some history could not be loaded; retry is available."),
+        ) if condition)
         for row in rows:
-            index = len(self.workflow_rows)
-            self.workflow_rows.append(row)
-            groups = self._workflow_job_groups(row)
-            state = row.get("status", "") or "unknown"
-            if row.get("conclusion"):
-                state += " / " + row["conclusion"]
-            unavailable = "读取失败 / unavailable" if row.get("jobs_error") else "—"
-            environment_parts = []
-            for key, marker in (("success", "✓"), ("pending", "◷"), ("failed", "✕"), ("other", "·")):
-                if groups[key]:
-                    environment_parts.append(f"{marker}{len(groups[key])}")
-            environment_text = " · ".join(environment_parts) or unavailable
-            values = (
-                state,
-                environment_text,
-                self._workflow_local_time(row.get("created_at")),
-                f"#{row.get('run_number', '')} / {row.get('run_attempt', 1)}",
-            )
-            self.workflow_list.insert("", "end", iid=str(index), text=row.get("tag", ""), values=values,
-                                      tags=("has_failures",) if groups["failed"] else ())
-        if reset and self.workflow_rows:
-            self.workflow_list.selection_set("0")
-            self._workflow_selected()
-        elif reset:
-            self._set_workflow_detail_message("没有可显示的 Tag 运行记录 / No matching tag runs")
-        summary = (f"{self.workflow_name.get().strip()} · 首批刷新完成：{self.workflow_refreshed_at or '—'}；"
-                   f"已显示 {len(self.workflow_rows)} 个 Tag。"
-                   "状态不会自动更新，请点击刷新；按运行创建时间，每个 Tag 取最新一次。"
-                   "仅匹配当前远端 Tag 和提交（已删除或移动的 Tag 可能不显示）；"
-                   "Job 成功不代表当前环境版本。")
-        jobs_unavailable = sum(bool(row.get("jobs_error")) for row in self.workflow_rows)
-        branches_unavailable = sum(not (row.get("branches") or {}).get("available") for row in self.workflow_rows)
-        if jobs_unavailable:
-            summary += f" {jobs_unavailable} 条的部署 Job 未能读取，可刷新重试。"
-        if branches_unavailable:
-            summary += f" {branches_unavailable} 条的分支关联不可用。"
-        if result.get("scan_limited"):
-            summary += " 已达到历史扫描上限。"
-        if result.get("warning"):
-            summary += " 部分历史加载失败，可继续重试。"
-        self.workflow_result.configure(text=summary)
+            self.workflow_list.insert("", "end", iid=str(len(self.workflow_rows)), text=row.get("tag", ""))
+            self.workflow_rows.append(dict(row))  # Approval state belongs to this snapshot only.
+        self._rebuild_workflow_environments()
         if update_status:
             self.status.set("Workflow 数据已加载 / Workflow data loaded")
-        self._update_controls()
+        self._project_workflow_rows(restore=restore, default_preview=reset)
 
-    def _workflow_load_failed(self, error, *, update_status=True):
+    def _workflow_default_values(self, row):
+        groups = self._workflow_job_groups(row)
+        state = row.get("status") or "unknown"
+        if row.get("conclusion"):
+            state += " / " + row["conclusion"]
+        markers = (("success", "✓"), ("pending", "◷"), ("failed", "✕"), ("other", "·"))
+        counts = " · ".join(f"{marker}{len(groups[key])}" for key, marker in markers if groups[key])
+        unavailable = "读取失败 / unavailable" if row.get("jobs_error") else "—"
+        return (state, counts or unavailable, self._workflow_local_time(row.get("created_at"))), bool(groups["failed"])
+
+    def _project_workflow_rows(self, *, restore=None, default_preview=False):
+        tree = self.workflow_list
+        old_selection = self._workflow_visible_selection()[0]
+        filtered = self._workflow_environment is not None
+        for column, title in zip(("state", "environment", "time"), (
+            ("Job 状态 / Job status", "环境 / Env", "部署时间 / Deploy time") if filtered
+            else ("状态 / Status", "Env / 部署", "创建时间 / Created")
+        )):
+            tree.heading(column, text=title)
+        dated, undated = [], []
+        restored = None
+        for index, row in enumerate(self.workflow_rows):
+            iid = str(index)
+            instant = None
+            if filtered:
+                job, instant = self._workflow_representative_job(row)
+                if job is None:
+                    continue
+                state = job.get("state") or "unknown"
+                values = (state, self._workflow_job_environments(job)[0], self._workflow_display_job_time(instant))
+                failed = state in WORKFLOW_JOB_FAILURES
+            else:
+                values, failed = self._workflow_default_values(row)
+            tree.item(iid, values=(*values, f"#{row.get('run_number', '')} / {row.get('run_attempt', 1)}"),
+                      tags=("has_failures",) if failed else ())
+            if instant is None:
+                undated.append(iid)
+            else:
+                dated.append((instant, iid))
+            if restore is not None and self._workflow_run_identity(row) == restore:
+                restored = iid
+        dated.sort(key=lambda item: item[0], reverse=True)
+        ordered = [iid for _, iid in dated] + undated
+        visible = set(ordered)
+        selected = old_selection if old_selection in visible else restored
+        authorize_default = default_preview and not filtered and selected is None and bool(ordered)
+        if authorize_default:
+            selected = ordered[0]
+        # set_children reorders/reattaches source IDs and detaches all others.
+        # Explicitly remove hidden selection/focus before Tk queues selection events.
+        for iid in tree.selection():
+            if iid != selected:
+                tree.selection_remove(iid)
+        if (old_selection is not None and old_selection not in visible) or tree.focus() not in visible:
+            tree.focus("")
+        tree.set_children("", *ordered)
+        self._workflow_visible_ids = visible
+        if selected is not None and tree.selection() != (selected,):
+            tree.selection_set(selected)
+            tree.focus(selected)
+            tree.see(selected)
+        self._workflow_selected()
+        self._render_workflow_result()
+        if authorize_default:
+            self._authorize_workflow_approvals(selected)
+
+    def _render_workflow_result(self):
+        if not self.workflow_loaded and not self._workflow_load_error:
+            self.workflow_result.configure(text="打开页面时加载 / Loaded when opened")
+            return
+        loaded, shown = len(self.workflow_rows), len(self._workflow_visible_ids)
+        lines = [f"{self.workflow_name.get().strip()} · 已加载 {loaded} 个 Tag · 当前显示 {shown} 个 / "
+                 f"{loaded} tags loaded · {shown} shown · 首批刷新 / First batch: {self.workflow_refreshed_at or '—'}",
+                 "仅在已加载记录内筛选 / Filters apply only to loaded records. "
+                 "仅匹配当前远端 Tag 和目标提交、每 Tag 一个运行；状态不会自动更新，Job 成功不代表当前环境版本。 "
+                 "/ Current remote tags and target commits only, one run per tag; not live. Job success does not identify the current deployment."]
+        if self._workflow_load_error:
+            lines.append("Workflow 加载失败；已有数据显示可能已过时 / Load failed; displayed data may be stale")
+        elif not shown:
+            if self._workflow_environment is not None:
+                lines.append(WORKFLOW_NO_MATCH)
+                if self.workflow_has_more:
+                    lines.append("可加载更多 / More records can be loaded")
+            else:
+                lines.append(WORKFLOW_EMPTY)
+        jobs_unavailable = sum(bool(row.get("jobs_error")) for row in self.workflow_rows)
+        branches_unavailable = sum(not (row.get("branches") or {}).get("available") for row in self.workflow_rows)
+        lines.extend(self._workflow_snapshot_notices)
+        if jobs_unavailable:
+            lines.append(f"{jobs_unavailable} 条的部署 Job 未能读取，可刷新重试 / Jobs unavailable for {jobs_unavailable} runs.")
+        if branches_unavailable:
+            lines.append(f"{branches_unavailable} 条的分支关联不可用 / Branch associations unavailable for {branches_unavailable} runs.")
+        self.workflow_result.configure(text="\n".join(lines))
+
+    def _workflow_load_failed(self, error, *, reset=True, update_status=True):
         self.workflow_load_pending = False
-        self.workflow_result.configure(text="Workflow 加载失败；已有数据显示可能已过时 / Load failed; displayed data may be stale")
+        self._workflow_load_error = True
+        if reset:
+            self.workflow_has_more = False  # The previous backend cursor may no longer be valid.
         if update_status:
             self.status.set(error.message)
-        self._update_controls()
+        self._workflow_selected()
+        self._render_workflow_result()
+
+    def _workflow_visible_selection(self):
+        selected = self.workflow_list.selection()
+        if selected and selected[0] in self._workflow_visible_ids:
+            iid = selected[0]
+            return iid, self.workflow_rows[int(iid)]
+        return None, None
 
     def _workflow_selected(self, _event=None):
-        selected = self.workflow_list.selection()
-        try:
-            index = int(selected[0]) if selected else -1
-            row = self.workflow_rows[index] if 0 <= index < len(self.workflow_rows) else None
-        except (ValueError, IndexError):
-            row, index = None, -1
+        iid, row = self._workflow_visible_selection()
+        if self._pending_workflow_approval_row is not row:
+            self._pending_workflow_approval_row = None
+        if self._workflow_selected_index != iid:
+            self.workflow_show_related.set(False)
+            self._workflow_selected_index = iid
         if row is None:
-            self._set_workflow_detail_message("选择运行查看详情 / Select a run to view details")
+            message = WORKFLOW_SELECT_RUN
+            if not self._workflow_visible_ids:
+                if self._workflow_load_error:
+                    message = "Workflow 加载失败 / Workflow load failed"
+                elif self.workflow_loaded:
+                    message = WORKFLOW_NO_MATCH if self._workflow_environment is not None else WORKFLOW_EMPTY
+            self._set_workflow_detail_message(message)
             self._update_controls()
             return
-        if self._workflow_selected_index != index:
-            self.workflow_show_related.set(False)
-            self._workflow_selected_index = index
 
         self._clear_workflow_detail()
         self._add_workflow_detail_card("运行摘要与触发者 / Run summary & trigger actor", [
@@ -1168,8 +1420,13 @@ class DesktopApp(tk.Tk):
 
         approval_state = row.get("approval_state", "not_loaded")
         approval_lines = []
-        if approval_state in ("not_loaded", "loading"):
+        if approval_state == "loading":
             approval_lines.append("读取中 / Loading…")
+        elif approval_state == "not_loaded":
+            if self._pending_workflow_approval_row is row:
+                approval_lines.append("等待读取审批记录 / Review history queued")
+            else:
+                approval_lines.append("选择此行读取审批记录 / Select this row to read review history")
         elif approval_state == "unavailable":
             approval_lines.append("审批记录不可用，无法确认审批人 / Review history unavailable")
         else:
@@ -1198,7 +1455,17 @@ class DesktopApp(tk.Tk):
             for key, title in (("success", "成功 / Succeeded"), ("pending", "等待或运行 / Waiting or running"),
                                ("failed", "失败或取消 / Failed or cancelled"), ("other", "跳过或其他 / Skipped or other")):
                 items = groups[key]
-                job_lines.append(title + ": " + (", ".join(f"{name} ({state})" for name, state in items) or "—"))
+                job_lines.append(title + (":" if items else ": —"))
+                for name, state, job in items:
+                    instant, source = self._workflow_job_time(job)
+                    time_text = self._workflow_display_job_time(instant)
+                    if state == "waiting":
+                        time_text += " · 未开始 / Not started"
+                    elif time_text != "—":
+                        time_text += f" · {source}"
+                        if state != "success":
+                            time_text += " · 非成功部署 / Not a successful deployment"
+                    job_lines.append(f"{name} ({state}) · {time_text}")
         job_lines.append(
             "✓ 表示该次 Job 的 Argo 同步及健康检查步骤成功；同步未确认不代表失败。"
             "Job 成功不保证环境当前仍运行该版本。 / ✓ means this job's Argo sync and health checks succeeded; unconfirmed sync is not a failure, and job success does not prove the environment still runs this version.")
@@ -1228,7 +1495,18 @@ class DesktopApp(tk.Tk):
         self._add_workflow_detail_card("分支关联 / Branch associations", branch_lines)
 
         self._update_controls()
-        if approval_state == "not_loaded":
+
+    def _workflow_mouse_selected(self, event):
+        tree = self.workflow_list
+        if tree.identify_region(event.x, event.y) in ("tree", "cell"):
+            self._authorize_workflow_approvals(tree.identify_row(event.y))
+
+    def _workflow_key_selected(self, _event):
+        self._authorize_workflow_approvals(self.workflow_list.focus())
+
+    def _authorize_workflow_approvals(self, iid):
+        selected, row = self._workflow_visible_selection()
+        if row is not None and iid == selected and row.get("approval_state", "not_loaded") == "not_loaded":
             self._queue_workflow_approvals(row)
 
     def _queue_workflow_approvals(self, row):
@@ -1239,6 +1517,7 @@ class DesktopApp(tk.Tk):
             return
         if self.busy:
             self._pending_workflow_approval_row = row
+            self._workflow_selected()
             return
         self._pending_workflow_approval_row = None
         row["approval_state"] = "loading"
@@ -1249,12 +1528,7 @@ class DesktopApp(tk.Tk):
                     and any(item is row for item in self.workflow_rows))
 
         def rerender_if_selected():
-            selection = self.workflow_list.selection()
-            try:
-                current = self.workflow_rows[int(selection[0])] if selection else None
-            except (ValueError, IndexError):
-                current = None
-            if current is row:
+            if self._workflow_visible_selection()[1] is row:
                 self._workflow_selected()
 
         def loaded(result):
@@ -1283,14 +1557,11 @@ class DesktopApp(tk.Tk):
 
         self._run_async("读取环境审批记录… / Loading environment review history…",
                         lambda: self.backend.workflow_run_approvals(run_id), loaded, on_error=failed)
+        rerender_if_selected()
 
     def _open_workflow_run(self):
-        selected = self.workflow_list.selection()
-        try:
-            row = self.workflow_rows[int(selected[0])] if selected else None
-            run_id = row.get("id") if row else None
-        except (ValueError, IndexError):
-            run_id = None
+        _, row = self._workflow_visible_selection()
+        run_id = row.get("id") if row is not None else None
         if self.repo_info and type(run_id) is int and run_id > 0:
             webbrowser.open(f"https://github.com/{self.repo_info['repository']}/actions/runs/{run_id}")
 
@@ -1534,7 +1805,7 @@ class DesktopApp(tk.Tk):
 
     def _tag_created(self, result):
         self.tags_fresh = False
-        self._reset_workflow_view()
+        self._reset_workflow_view(preserve_filters=True)
         self.tag_result.configure(
             text=f"已在 GitHub 创建 Tag {result.get('tag')} → origin/{result.get('branch')} / "
                  "Remote tag created at the selected branch tip")
@@ -2320,15 +2591,10 @@ class DesktopApp(tk.Tk):
         self.workflow_more_button.configure(
             state="normal" if workflow_ready and self.workflow_loaded and self.workflow_has_more else "disabled")
         self.workflow_name_entry.configure(state="readonly" if workflow_ready else "disabled")
-        workflow_selected = self.workflow_list.selection()
-        selected_row = None
-        if workflow_selected:
-            try:
-                index = int(workflow_selected[0])
-                if 0 <= index < len(self.workflow_rows):
-                    selected_row = self.workflow_rows[index]
-            except ValueError:
-                pass
+        self.workflow_environment_box.configure(state="readonly" if self.repo_info else "disabled")
+        self.workflow_status_box.configure(
+            state="readonly" if self.repo_info and self._workflow_environment is not None else "disabled")
+        _, selected_row = self._workflow_visible_selection()
         self.workflow_open_button.configure(state="normal" if workflow_ready and selected_row else "disabled")
         self.workflow_related_checkbox.configure(
             state="normal" if workflow_ready and selected_row
@@ -2390,11 +2656,7 @@ class DesktopApp(tk.Tk):
             self.load_workflow_tags(reset=True, update_status=False)
         if not self.busy and self._pending_workflow_approval_row is not None:
             row, self._pending_workflow_approval_row = self._pending_workflow_approval_row, None
-            selection = self.workflow_list.selection()
-            try:
-                current = self.workflow_rows[int(selection[0])] if selection else None
-            except (ValueError, IndexError):
-                current = None
+            _, current = self._workflow_visible_selection()
             if current is row and row.get("approval_state", "not_loaded") == "not_loaded":
                 self._queue_workflow_approvals(row)
         try:

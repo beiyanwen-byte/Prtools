@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -33,6 +34,15 @@ COPILOT_REVIEWER_LOGIN = "copilot-pull-request-reviewer[bot]"
 _TOKEN_SYNTAX = re.compile(r"[!-~]{1,8192}")
 _TOKEN_TYPE_SYNTAX = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SCOPE_SYNTAX = re.compile(r"[ -~]{0,1024}")
+_WORKFLOW_TIMESTAMP = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.([0-9]{1,6}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+_WORKFLOW_TERMINAL_CONCLUSIONS = (
+    "success", "failure", "cancelled", "timed_out", "action_required",
+    "startup_failure", "skipped", "neutral", "stale",
+)
+_ARGO_SYNC_STEP = "sync the argo cd application and wait for a healthy state"
 
 MAX_TITLE_SUBJECT = 120
 MAX_SUMMARY_ENTRY = 300
@@ -82,6 +92,22 @@ def _first_line(message):
         if candidate:
             return candidate
     return ""
+
+
+def _workflow_timestamp(value):
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    match = _WORKFLOW_TIMESTAMP.fullmatch(value)
+    if not match:
+        return None
+    clock, fraction, offset = match.groups()
+    # Python 3.10 requires either three or six digits and does not accept Z.
+    fraction = "." + fraction.ljust(6, "0") if fraction else ""
+    offset = "+00:00" if offset == "Z" else offset
+    try:
+        return datetime.fromisoformat(clock + fraction + offset).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def build_default_title(commits, base, source):
@@ -597,15 +623,40 @@ class GitHubAPI:
                     state = "in_progress"
                 else:
                     state = "unknown"
+                completed_at = started_at = sync_completed_at = None
+                raw_conclusion = item.get("conclusion")
+                terminal = (item.get("status") == "completed"
+                            and raw_conclusion in _WORKFLOW_TERMINAL_CONCLUSIONS)
+                if terminal:
+                    started_at = _workflow_timestamp(item.get("started_at"))
+                    completed_at = _workflow_timestamp(item.get("completed_at"))
+                    if completed_at is not None and started_at is not None and completed_at < started_at:
+                        completed_at = None
+                successful = terminal and raw_conclusion == "success"
+                sync_confirmed = False
                 steps = item.get("steps")
-                sync_confirmed = isinstance(steps, list) and any(
-                    isinstance(step, dict)
-                    and isinstance(step.get("name"), str)
-                    and step["name"].casefold() == "sync the argo cd application and wait for a healthy state"
-                    and step.get("status") == "completed" and step.get("conclusion") == "success"
-                    for step in steps)
+                for step in (steps if isinstance(steps, list) else ()):
+                    if not (isinstance(step, dict) and isinstance(step.get("name"), str)
+                            and step["name"].casefold() == _ARGO_SYNC_STEP
+                            and step.get("status") == "completed" and step.get("conclusion") == "success"):
+                        continue
+                    sync_confirmed = True
+                    if not successful:
+                        break
+                    step_end = _workflow_timestamp(step.get("completed_at"))
+                    if step_end is None:
+                        continue
+                    step_start = _workflow_timestamp(step.get("started_at"))
+                    if ((step_start is not None and step_end < step_start)
+                            or (started_at is not None and step_end < started_at)
+                            or (completed_at is not None and step_end > completed_at)):
+                        continue
+                    if sync_completed_at is None or step_end > sync_completed_at:
+                        sync_completed_at = step_end
                 jobs.append({"environment": match.group(1).strip() if match else "",
-                             "job_name": name_text, "state": state, "sync_confirmed": sync_confirmed})
+                             "job_name": name_text, "state": state, "sync_confirmed": sync_confirmed,
+                             "completed_at": completed_at.isoformat() if completed_at is not None else None,
+                             "sync_completed_at": sync_completed_at.isoformat() if sync_completed_at is not None else None})
             repository_id = self._repository_id_for_pagination(headers, repository)
             next_page = _next_page(headers, page, path, repository_id=repository_id)
             if next_page is None:
