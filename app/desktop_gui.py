@@ -46,11 +46,49 @@ class DesktopApp(tk.Tk):
         self.backend = backend or DesktopBackendClient()
         self.events = queue.Queue()
         self.busy = False
+        self._read_only_worker = False
+        self._association_worker = False
+        self._closing = False
+        self._pending_branch_save = False
+        self._pending_ref_refresh = None
+        self._connection_generation = 0
+        self._pending_repository_intent = None
+        self._initial_fetch_after_id = None
+        self._initial_fetch_pending = False
+        self._saved_branches_pending = {}
+        self._connected_draft = None
+        self._connection_notice = ""
         self.repo_info = None
         self.remote_fresh = False
         self.tags_fresh = False
         self.tag_load_pending = False
+        self._tag_snapshot = None
+        self._tag_snapshot_generation = 0
+        self._tag_cache_state = "missing"
+        self._tag_limited = False
+        self._tag_freshness_notice = ""
+        self._tag_operation_notice = ""
+        self._tag_names = []
+        self._tag_exact_by_sha = {}
+        self._tag_history = {}
+        self._tag_history_after_id = None
+        self._pending_tag_history = None
+        self._pending_tag_preview = None
+        self._tag_preview_checking = False
+        self._tag_preview_failed = False
+        self._tag_history_scope = 0
+        self._tag_sync_blocked = False
         self.workflow_loaded = False
+        self._workflow_generation = 0
+        self._workflow_stale = False
+        self._workflow_revalidate_pending = False
+        self._workflow_detail_scope = 0
+        self._workflow_detail_after_id = None
+        self._pending_workflow_detail = None
+        self._workflow_exact_override = None
+        self._workflow_preview_key = None
+        self._workflow_preview_state = "unavailable"
+        self._workflow_preview_snapshot = None
         self.workflow_load_pending = False
         self.workflow_has_more = False
         self.workflow_rows = []
@@ -105,6 +143,7 @@ class DesktopApp(tk.Tk):
         self.workflow_show_related = tk.BooleanVar(value=False)
         self.branch_tag_data = []
         self.tag_rows = {}
+        self._tag_dialog = None
         self.status = tk.StringVar(value="选择本地 GitHub 仓库，然后连接 / Select a local GitHub repository")
 
         self.branch_suggestion_values = tk.StringVar()
@@ -250,8 +289,8 @@ class DesktopApp(tk.Tk):
         self.tag_refresh_button = ttk.Button(tag_controls, text="刷新 / Refresh", command=self.refresh_tags, state="disabled")
         self.tag_refresh_button.grid(row=0, column=4, padx=(6, 0))
         self.tag_related_checkbox = ttk.Checkbutton(
-            tag_controls, text="显示其他关联分支 / Show other reachable branches",
-            variable=self.tag_show_related, command=self._render_branch_tags, state="disabled")
+            tag_controls, text="查找其他可达 / Find other reachable",
+            variable=self.tag_show_related, command=self._tag_related_changed, state="disabled")
         self.tag_related_checkbox.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
         self.tag_branch_search.trace_add("write", self._tag_branch_filter_changed)
         self.tag_search.trace_add("write", self._tag_filter_changed)
@@ -273,6 +312,15 @@ class DesktopApp(tk.Tk):
         self.tag_list.bind("<Button-5>", lambda _event: self.tag_list.yview_scroll(3, "units"))
         self.tag_result = ttk.Label(tags_tab, text="", wraplength=800)
         self.tag_result.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        self.tag_candidate_frame = ttk.Frame(tags_tab)
+        self.tag_candidate_frame.grid(row=3, column=0, sticky="ew")
+        self.tag_candidate_frame.columnconfigure(0, weight=1)
+        self.tag_candidates = tk.Listbox(self.tag_candidate_frame, height=3, exportselection=False)
+        self.tag_candidates.grid(row=0, column=0, sticky="ew")
+        candidate_scroll = ttk.Scrollbar(self.tag_candidate_frame, command=self.tag_candidates.yview)
+        candidate_scroll.grid(row=0, column=1, sticky="ns")
+        self.tag_candidates.configure(yscrollcommand=candidate_scroll.set)
+        self.tag_candidate_frame.grid_remove()
 
         workflow_tab.columnconfigure(0, weight=1)
         # Keep space for the tree headings, three rows, and its scrollbar.
@@ -285,7 +333,7 @@ class DesktopApp(tk.Tk):
         self.workflow_name_entry = ttk.Entry(workflow_header, textvariable=self.workflow_name, width=28, state="readonly")
         self.workflow_name_entry.grid(row=0, column=1, padx=(6, 0))
         self.workflow_refresh_button = ttk.Button(workflow_header, text="刷新 / Refresh",
-                                                  command=lambda: self.load_workflow_tags(reset=True))
+                                                   command=lambda: self.load_workflow_tags(reset=True, revalidate_tags=True))
         self.workflow_refresh_button.grid(row=0, column=2, padx=(6, 0))
         self.workflow_more_button = ttk.Button(workflow_header, text="加载更多 / Load more",
                                                command=lambda: self.load_workflow_tags(reset=False))
@@ -364,7 +412,7 @@ class DesktopApp(tk.Tk):
         workflow_actions.columnconfigure(0, weight=1)
         self.workflow_related_checkbox = ttk.Checkbutton(
             workflow_actions, text="显示其他关联分支 / Show other reachable branches",
-            variable=self.workflow_show_related, command=self._workflow_selected)
+            variable=self.workflow_show_related, command=self._workflow_related_changed)
         self.workflow_related_checkbox.grid(row=0, column=0, sticky="w")
         self.workflow_open_button = ttk.Button(workflow_actions, text="在 GitHub 查看 / Open on GitHub",
                                                command=self._open_workflow_run)
@@ -589,6 +637,7 @@ class DesktopApp(tk.Tk):
         self.repo_tree.delete(*self.repo_tree.get_children())
 
         def work():
+            self.backend.sign_out()
             repositories = self._find_workspace_repositories(path)
             if remember:
                 self.backend.remember_local_repository_path(path)
@@ -606,13 +655,14 @@ class DesktopApp(tk.Tk):
     def _repository_selected(self, _event=None):
         selection = self.repo_tree.selection()
         path = self.workspace_repositories.get(selection[0]) if selection else None
-        if self.busy:
+        if self.busy and not self._read_only_worker:
             return
         if not path:
-            self._clear_repository_state()
+            if self.repo_path.get():
+                self.sign_out()
+                self.repo_path.set("")
             self.status.set("请选择一个 Git 仓库 / Select a Git repository")
             return
-        self._clear_repository_state()
         self.repo_path.set(path)
         self.connect()
 
@@ -648,12 +698,25 @@ class DesktopApp(tk.Tk):
         if not path:
             self.status.set("先选择本地仓库文件夹 / Choose a local repository folder first")
             return
+        if self.busy and not self._read_only_worker:
+            return
+        self._clear_repository_state(keep_path=True)
+        self.origin_url.set("")
+        self._queue_repository_intent(lambda: self._connect_path(path, token))
 
+    def _queue_repository_intent(self, intent):
+        if self.busy:
+            self._pending_repository_intent = intent
+        else:
+            intent()
+
+    def _connect_path(self, path, token):
         origin_url = ""
 
         def work():
             nonlocal origin_url
             try:
+                self.backend.sign_out()
                 description = self.backend.describe_repository(path)
                 origin_url = description.get("origin_url", "")
                 if token is not None:
@@ -693,15 +756,18 @@ class DesktopApp(tk.Tk):
                         raise helper_error
                     elif storage_unavailable:
                         info["credential_read_warning"] = True
-                fetch_error = ""
-                try:
-                    fetch = self.backend.fetch_remote()
-                except DesktopBackendError as error:
-                    fetch = None
-                    fetch_error = error.message
-                branches = self.backend.load_branches()
+                def cached(read, fallback):
+                    try:
+                        return read()
+                    except DesktopBackendError as error:
+                        if error.code not in ("git_refs_unavailable", "response_too_large"):
+                            raise
+                        return {**fallback, "cache_state": "unavailable"}
+
+                branches = cached(lambda: self.backend.load_branches(cached=True), {"branches": []})
+                tags = cached(lambda: self.backend.list_branch_tags(sync=False), {"branches": [], "tags": []})
                 settings = self.backend.load_settings()
-                return ({**info, "origin_url": origin_url}, branches, settings.get("draft", {}), fetch, fetch_error,
+                return ({**info, "origin_url": origin_url}, branches, settings.get("draft", {}), tags,
                         settings.get("branch_selection"), settings.get("reviewer_selection"),
                         settings.get("tag_rules", {}))
             except Exception:
@@ -712,8 +778,8 @@ class DesktopApp(tk.Tk):
             self.origin_url.set(origin_url)
             self._connect_failed(error, manual_token=token is not None)
 
-        self._run_async("读取本地 origin、Git 凭据和远程分支… / Connecting and loading remote branches…", work,
-                        self._connected, on_error=failed)
+        self._run_async("验证账号与仓库并读取本地缓存… / Verifying account and repository and reading cache…",
+                        work, self._connected, on_error=failed, read_only=True, refresh_activity=False)
 
     def _connect_failed(self, error, *, manual_token=False):
         if manual_token or error.code not in ("credential_missing", "credential_invalid", "github_auth_failed"):
@@ -757,7 +823,8 @@ class DesktopApp(tk.Tk):
         self.tag_suggestion_branches = {rule["branch"] for rule in tag_rules.get("suggestions", [])}
 
     def _connected(self, result):
-        info, branches, draft, _fetch, fetch_error, branch_selection, reviewer_selection, tag_rules = result
+        info, cache, draft, tags, branch_selection, reviewer_selection, tag_rules = result
+        branches = cache.get("branches", [])
         self.origin_url.set(info.get("origin_url", ""))
         self.tag_load_pending = False
         self._apply_tag_rules(tag_rules, info["repository"])
@@ -766,8 +833,8 @@ class DesktopApp(tk.Tk):
         self.remote_branch_shas = {item["name"]: item["sha"] for item in branches}
         self.repo_info = info
         self.workflow_name.set(default_workflow_name(info["repository"]))
-        self.remote_fresh = not bool(fetch_error)
-        self.tags_fresh = bool(_fetch and _fetch.get("tags_fresh"))
+        self.remote_fresh = False
+        self.tags_fresh = False
         self._filter_branch_options()
         repo_key = info["repository"].casefold()
         saved = (branch_selection if isinstance(branch_selection, dict)
@@ -775,23 +842,21 @@ class DesktopApp(tk.Tk):
                  and branch_selection["repository"].casefold() == repo_key else None)
         legacy_matches = (isinstance(draft, dict) and isinstance(draft.get("repository"), str)
                           and draft["repository"].casefold() == repo_key
-                          and draft.get("base_branch") in names
-                          and draft.get("source_branch") in names
+                          and draft.get("base_branch") and draft.get("source_branch")
                           and draft.get("base_branch") != draft.get("source_branch"))
-        missing_saved_branch = False
+        self._connected_draft = draft if legacy_matches else None
         if saved is not None:
-            saved_base, saved_source = saved.get("base_branch", ""), saved.get("source_branch", "")
-            base = saved_base if saved_base in names else ""
-            source = saved_source if saved_source in names else ""
-            missing_saved_branch = bool((saved_base and not base) or (saved_source and not source))
+            wanted = saved.get("base_branch", ""), saved.get("source_branch", "")
         elif legacy_matches:
             # Backward compatibility with drafts saved before per-repo memory.
-            base, source = draft["base_branch"], draft["source_branch"]
+            wanted = draft["base_branch"], draft["source_branch"]
         else:
             # Do not silently choose GitHub's default branch.
-            base = ""
             current = info.get("current_branch", "")
-            source = current if current in names else ""
+            wanted = "", current if current in names else ""
+        base, source = (name if name in names else "" for name in wanted)
+        self._saved_branches_pending = {field: name for field, name in zip(("base", "source"), wanted)
+                                        if name and name not in names}
         self.base.set(f"origin/{base}" if base else "")
         self.source.set(f"origin/{source}" if source else "")
         draft_matches = bool(legacy_matches and base == draft["base_branch"]
@@ -813,7 +878,7 @@ class DesktopApp(tk.Tk):
         if saved_reviewers is not None:
             # Reviewer choices belong to the repository, not one base/source draft.
             self.selected_reviewers = list(saved_reviewers["reviewers"])
-        elif draft_matches:
+        elif legacy_matches and wanted == (draft["base_branch"], draft["source_branch"]):
             # Migrate legacy draft reviewers without changing their Copilot default.
             self.selected_reviewers = list(draft.get("reviewers", []))
             if not any(login.casefold() == "copilot" for login in self.selected_reviewers):
@@ -829,31 +894,34 @@ class DesktopApp(tk.Tk):
         self.reviewer_results.delete(0, "end")
         self.verified_reviewers.clear()
         self._render_selected_reviewers()
-        self.branch_tag_data = []
-        self._render_branch_tags()
+        self._tag_freshness_notice = "正在刷新 / Refreshing"
+        self._branch_tags_loaded(tags)
         self._reset_workflow_view()
         self.account.set(f"Connected as {info['login']} / 已连接 {info['login']}")
         visibility = "private" if info.get("private") else "public"
-        if fetch_error:
-            self.status.set(f"已连接 {info['repository']} ({visibility})；Fetch 失败，分支可能是缓存 / Fetch failed; cached branches may be stale: {fetch_error}")
-        else:
-            self.status.set(f"已连接 {info['repository']} ({visibility})；Fetch 完成，已加载 {len(names)} 个远程分支 / Fetched {len(names)} remote branches")
-        if missing_saved_branch:
-            self.status.set(self.status.get() + "；上次选择的分支已不可用，请重新选择 / A saved branch is unavailable; select it again")
+        cache_notice = {
+            "readable": f"已显示 {len(names)} 个缓存分支 / Showing {len(names)} cached branches",
+            "partial": "分支缓存不完整 / Partial branch cache",
+            "missing": "无缓存分支 / No cached branches",
+            "unavailable": "无法读取分支缓存 / Branch cache unreadable",
+        }.get(cache.get("cache_state"), "无法读取分支缓存 / Branch cache unreadable")
+        self._connection_notice = ""
         if info.get("credential_storage_warning"):
             hint = info.get("credential_storage_hint", "")
-            self.status.set(self.status.get() + "；Token 未能安全保存，仅本次使用 / Token not saved; session only"
-                            + (f"；{hint}" if hint else ""))
+            self._connection_notice = ("；Token 未能安全保存，仅本次使用 / Token not saved; session only"
+                                       + (f"；{hint}" if hint else ""))
         elif info.get("credential_read_warning"):
-            self.status.set(self.status.get() + "；无法读取安全凭据，已使用 Git 凭据 / Secure credentials unavailable; Git credential used")
-        self.tag_result.configure(
-            text="点击 Tags 标签页时再加载远端 Tag / Remote tags load when the Tags tab is opened")
-        self.sign_out_button.configure(state="normal")
+            self._connection_notice = "；无法读取安全凭据，已使用 Git 凭据 / Secure credentials unavailable; Git credential used"
+        self.status.set(f"已连接 {info['repository']} ({visibility})；{cache_notice}；等待刷新 / Refresh pending"
+                        + self._connection_notice)
         self._update_controls()
-        if self._tag_tab_is_selected():
-            self._queue_branch_tag_load()
-        elif self.notebook.select() == str(self.workflow_tab):
-            self._queue_workflow_load()
+        self._initial_fetch_pending = True
+        self._initial_fetch_after_id = self.after_idle(self._start_initial_fetch)
+
+    def _start_initial_fetch(self):
+        self._initial_fetch_after_id = None
+        if self._initial_fetch_pending and not self.busy and self.repo_info:
+            self.fetch_remote()
 
     def fetch_remote(self):
         if not self.repo_info:
@@ -862,37 +930,55 @@ class DesktopApp(tk.Tk):
 
         if self.busy:
             return
+        initial = self._initial_fetch_pending
+        self._initial_fetch_pending = False
+        self._begin_ref_sync(combined=False)
+        self._run_async("Fetch origin，更新本地远程跟踪分支… / Fetching origin…",
+                        self.backend.fetch_remote, self._fetched,
+                        on_error=lambda error: self._tags_refresh_failed(error, initial=initial),
+                        update_status=not initial, read_only=True)
+
+    def _begin_ref_sync(self, *, combined):
         self.remote_fresh = False
         self.tags_fresh = False
         self.tag_load_pending = False
+        self._tag_sync_blocked = False
+        self._tag_preview_failed = False
+        self._tag_operation_notice = ""
+        self._invalidate_tag_associations()
         self._invalidate_selection()
-        self._reset_workflow_view(preserve_filters=True)
-        self.tag_result.configure(text="正在刷新；旧数据已过期 / Refreshing; previous data is stale")
+        if combined:
+            self._mark_workflow_stale()
+        else:
+            self._reset_workflow_view(preserve_filters=True)
+        self._tag_freshness_notice = "正在刷新；已显示数据可能过期 / Refreshing; displayed data may be stale"
+        self._render_branch_tags(preserve_scroll=True)
 
-        def work():
-            result = self.backend.fetch_remote()
-            branches = self.backend.load_branches()
-            return result, branches
-
-        self._run_async("Fetch origin，更新本地远程跟踪分支… / Fetching origin…", work, self._fetched,
-                        on_error=self._tags_refresh_failed)
-
-    def _fetched(self, result, *, queue_load=True, preserve_tags=False):
-        fetch, branches = result
+    def _fetched(self, fetch, *, combined=False):
+        branches = fetch["branches"]
         self.tag_load_pending = False
-        old_base = self._selected_remote_branch(self.base)
-        old_source = self._selected_remote_branch(self.source)
+        wanted = [self._selected_remote_branch(var) or self._saved_branches_pending.get(field, "")
+                  for field, var in (("base", self.base), ("source", self.source))]
+        self._saved_branches_pending.clear()
         self.remote_branches = [item["name"] for item in branches]
         self.remote_branch_shas = {item["name"]: item["sha"] for item in branches}
         self.remote_fresh = True
         self.tags_fresh = bool(fetch.get("tags_fresh"))
         self._filter_branch_options()
-        self.base.set(f"origin/{old_base}" if old_base in self.remote_branches else "")
-        self.source.set(f"origin/{old_source}" if old_source in self.remote_branches else "")
-        if not preserve_tags:
-            self.branch_tag_data = []
-            self._render_branch_tags()
-        self._reset_workflow_view(preserve_filters=True)
+        for var, search, name in zip((self.base, self.source), (self.base_search, self.source_search), wanted):
+            selected = f"origin/{name}" if name in self.remote_branch_shas else ""
+            if var.get() != selected:
+                typed = search.get() if search.get() != var.get() else None
+                var.set(selected)
+                if typed is not None:
+                    search.set(typed)
+        draft, self._connected_draft = self._connected_draft, None
+        if (draft and not self.draft_context and not self.title_var.get() and not self.body.get("1.0", "end-1c")
+                and self._selected_remote_branch(self.base) == draft["base_branch"]
+                and self._selected_remote_branch(self.source) == draft["source_branch"]):
+            self.title_var.set(draft.get("title", ""))
+            self.body.insert("1.0", draft.get("body", ""))
+            self.draft_context = (self.repo_info["repository"], draft["base_branch"], draft["source_branch"])
         self.comparison = None
         self.inspection = None
         self.files.delete(*self.files.get_children())
@@ -903,85 +989,136 @@ class DesktopApp(tk.Tk):
         self.summary.set("Remote branch refs refreshed from origin.")
         self.status.set(
             f"Fetch 完成：{fetch['count']} 个远程分支，新增 {fetch['added']}，更新 {fetch['updated']} / "
-            f"Fetch complete: {fetch['count']} branches, {fetch['added']} new, {fetch['updated']} updated")
-        if (old_base and old_base not in self.remote_branches) or (old_source and old_source not in self.remote_branches):
+            f"Fetch complete: {fetch['count']} branches, {fetch['added']} new, {fetch['updated']} updated"
+            + (f" · {fetch['tags_count']} Tags" if combined else "") + self._connection_notice)
+        if any(name and name not in self.remote_branch_shas for name in wanted):
             self.status.set(self.status.get() + "；原选分支已不可用，请重新选择 / A selected branch is unavailable; select it again")
-        self.tag_result.configure(
-            text="点击 Tags 标签页时再加载远端 Tag / Remote tags load when the Tags tab is opened")
+        if not combined:
+            self._tag_freshness_notice = "本地 Tags 待同步 / Local tags await sync"
+            self._render_branch_tags(preserve_scroll=True)
         self._update_controls()
-        if queue_load and self._tag_tab_is_selected():
+        if not combined and self._tag_tab_is_selected():
             self._queue_branch_tag_load()
-        elif queue_load and self.notebook.select() == str(self.workflow_tab):
+        elif not combined and self.notebook.select() == str(self.workflow_tab):
             self._queue_workflow_load()
 
     def refresh_tags(self):
-        if not self.repo_info or self.busy:
+        if not self.repo_info or (self.busy and not self._association_worker):
             return
-        self.remote_fresh = False
-        self.tags_fresh = False
-        self.tag_load_pending = False
-        self._invalidate_selection()
-        self._reset_workflow_view(preserve_filters=True)
-        self.tag_result.configure(text="正在刷新；旧数据已过期 / Refreshing; previous data is stale")
+        self._initial_fetch_pending = False
+        self._begin_ref_sync(combined=True)
+        if self.busy:
+            self._pending_ref_refresh = self._combined_ref_sync
+            self._update_controls()
+            return
+        self._combined_ref_sync()
 
+    def _combined_ref_sync(self):
         def work():
-            result = self.backend.fetch_remote()
-            return result, self.backend.load_branches()
+            result = self.backend.fetch_remote(include_tags=True)
+            return result, self.backend.list_branch_tags(sync=False)
+
+        def loaded(result):
+            fetch, tags = result
+            branch_shas = {branch["name"]: branch["sha"] for branch in fetch["branches"]}
+            if (not self._valid_tag_view(tags) or tags.get("branches_fresh") is False
+                    or not tags.get("tags_fresh") or not tags.get("snapshot")
+                    or (not tags.get("limited") and len(tags["branches"]) != fetch["count"])
+                    or any(branch_shas.get(item["name"]) != item.get("sha") for item in tags["branches"])):
+                self._tags_refresh_failed(DesktopBackendError(
+                    "snapshot_changed", "Local refs changed after synchronization; refresh again."))
+                return
+            self._fetched(fetch, combined=True)
+            self._tag_freshness_notice = ""
+            self._branch_tags_loaded(tags)
 
         self._run_async("刷新远程分支和 Tags… / Refreshing remote branches and tags…", work,
-                        self._tags_branches_refreshed, on_error=self._tags_refresh_failed)
+                        loaded, on_error=self._tags_refresh_failed, read_only=True)
 
-    def _tags_branches_refreshed(self, result):
-        self._fetched(result, queue_load=False, preserve_tags=True)
-        if self.notebook.select() == str(self.workflow_tab):
-            self.workflow_load_pending = True
-        self.tag_result.configure(text="分支已刷新，正在刷新 Tags；旧数据已过期 / Refreshing tags; previous data is stale")
-        self.load_branch_tags(update_status=False)
-
-    def _tags_refresh_failed(self, error):
+    def _tags_refresh_failed(self, error, *, initial=False):
+        self._cancel_tag_history()
         self.remote_fresh = False
         self.tags_fresh = False
         self.tag_load_pending = False
-        self.tag_result.configure(text="刷新失败，现有数据已过期；请重试 / Refresh failed; displayed data is stale. Retry.")
-        self.status.set(error.message)
+        self._tag_freshness_notice = "刷新失败，已显示数据过期；请重试 / Refresh failed; displayed data is stale. Retry."
+        self._render_branch_tags(preserve_scroll=True)
+        self.status.set(f"Fetch 失败；缓存可能过期 / Fetch failed; cache may be stale: {error.message}"
+                        + self._connection_notice)
+        if initial and self.notebook.select() == str(self.workflow_tab):
+            self._queue_workflow_load()
 
     def load_branch_tags(self, *, update_status=True):
         if not self.repo_info:
             self.tag_result.configure(text="先连接本地仓库 / Connect a local repository first")
             return
-        if self.tags_fresh:
+        if self.tags_fresh or self._tag_sync_blocked:
             self.tag_load_pending = False
             return
         if not self.remote_fresh:
-            self.tag_result.configure(text="先 Fetch 分支和远端 Tags / Fetch branches and remote tags first")
             return
         if self.busy:
             self.tag_load_pending = True
             return
         self.tag_load_pending = False
-        self._run_async("整理远程分支与可达 Tags… / Mapping remote tags to branches…",
-                        self.backend.list_branch_tags, self._branch_tags_loaded,
-                        on_error=self._branch_tags_failed, update_status=update_status)
+        self._invalidate_tag_associations()
+        self._tag_freshness_notice = "正在同步 Tags / Synchronizing tags"
+        self._render_branch_tags(preserve_scroll=True)
+
+        def loaded(result):
+            self._branch_tags_loaded(result)
+            if not self.tags_fresh and not self._tag_sync_blocked:
+                self._branch_tags_failed(DesktopBackendError("tag_sync_failed", "Tags could not be verified; refresh again."))
+
+        self._run_async("同步远程 Tags… / Synchronizing remote tags…",
+                        lambda: self.backend.list_branch_tags(sync=True), loaded,
+                        on_error=self._branch_tags_failed, update_status=update_status, read_only=True)
 
     def _branch_tags_failed(self, error):
+        if error.code in ("fetch_required", "branch_unverified", "repository_changed"):
+            self._local_refs_changed()
         self.tags_fresh = False
         self.tag_load_pending = False
-        self.tag_result.configure(text="Tag 加载失败，现有数据已过期；请点击刷新重试 / Tag loading failed; displayed data is stale. Press Refresh to retry.")
+        self._tag_sync_blocked = True
+        self._mark_workflow_stale()
+        self._tag_freshness_notice = "Tag 加载失败；数据过期，请刷新重试 / Tag loading failed; stale data. Press Refresh to retry."
+        self._render_branch_tags(preserve_scroll=True)
         self.status.set(error.message)
 
-    def _branch_tags_loaded(self, result):
-        tags = result.get("tags", [])
-        branches = result.get("branches", [])
-        if (not isinstance(tags, list) or not isinstance(branches, list)
-                or any(not isinstance(branch, dict) or not isinstance(branch.get("tag_indexes"), list)
-                       or any(type(index) is not int or not 0 <= index < len(tags)
-                              for index in branch["tag_indexes"]) for branch in branches)):
+    @staticmethod
+    def _valid_tag_view(result):
+        return (isinstance(result, dict) and all(isinstance(result.get(group), list) and all(
+            isinstance(item, dict) and isinstance(item.get("name"), str)
+            and (item.get("sha") is None or isinstance(item["sha"], str))
+            for item in result[group]) for group in ("branches", "tags")))
+
+    def _branch_tags_loaded(self, result, *, schedule_history=True):
+        if not self._valid_tag_view(result):
             self._branch_tags_failed(DesktopBackendError("tag_list_invalid", "Invalid tag list returned by backend."))
             return
-        self.tags_fresh = True
-        self.branch_tag_data = [{**branch, "tags": [tags[index] for index in branch["tag_indexes"]]}
-                                for branch in branches]
+        self._apply_preview_branch_gate(result)
+        self._cancel_tag_history()
+        self._tag_preview_failed = False
+        self._tag_snapshot_generation += 1
+        snapshot = result.get("snapshot")
+        if snapshot != self._tag_snapshot:
+            self._tag_history.clear()
+        self._tag_snapshot = snapshot
+        self._tag_cache_state = result.get("cache_state", "unavailable")
+        self._tag_limited = bool(result.get("limited"))
+        self.tags_fresh = bool(result.get("tags_fresh")) and self.remote_fresh
+        if self.tags_fresh:
+            self._tag_freshness_notice = ""
+        if result.get("workflow_stale"):
+            self._mark_workflow_stale()
+        self.branch_tag_data = result["branches"]
+        self._tag_names = sorted(result["tags"], key=self._tag_time_key)
+        self._tag_exact_by_sha = {}
+        for tag in self._tag_names:
+            if tag.get("sha"):
+                self._tag_exact_by_sha.setdefault(tag["sha"].casefold(), []).append(tag)
         self._render_branch_tags()
+        if schedule_history:
+            self._schedule_tag_history()
         self._update_controls()
 
     def _tag_tab_is_selected(self):
@@ -989,12 +1126,21 @@ class DesktopApp(tk.Tk):
 
     def _notebook_tab_changed(self, _event=None):
         if self._tag_tab_is_selected():
+            self._leave_workflow_details()
             self._queue_branch_tag_load()
+            if self.tags_fresh or self._tag_sync_blocked or not self.remote_fresh:
+                self._queue_tag_preview()
+                self._render_branch_tags(preserve_scroll=True)
         elif self.notebook.select() == str(self.workflow_tab):
+            self._leave_tag_details()
             self._queue_workflow_load()
+            self._workflow_selected()
+        else:
+            self._leave_tag_details()
+            self._leave_workflow_details()
 
     def _queue_branch_tag_load(self):
-        if not self.repo_info or not self.remote_fresh or self.tags_fresh:
+        if not self.repo_info or not self.remote_fresh or self.tags_fresh or self._tag_sync_blocked:
             return
         self.tag_load_pending = True
         if not self.busy:
@@ -1047,6 +1193,9 @@ class DesktopApp(tk.Tk):
             self._workflow_detail_labels.append(label)
 
     def _clear_workflow_rows(self):
+        self._workflow_generation += 1
+        self._cancel_workflow_detail()
+        self._workflow_exact_override = None
         self.workflow_list.delete(*(str(index) for index in range(len(self.workflow_rows))))
         self.workflow_rows = []
         self._workflow_visible_ids.clear()
@@ -1057,6 +1206,8 @@ class DesktopApp(tk.Tk):
     def _reset_workflow_view(self, *, preserve_filters=False):
         self.workflow_loaded = False
         self.workflow_load_pending = False
+        self._workflow_revalidate_pending = False
+        self._workflow_stale = False
         self.workflow_has_more = False
         self.workflow_refreshed_at = ""
         self._workflow_snapshot_notices = ()
@@ -1069,35 +1220,61 @@ class DesktopApp(tk.Tk):
         self._workflow_selected()
         self._render_workflow_result()
 
+    def _mark_workflow_stale(self):
+        if not self.workflow_loaded:
+            return
+        self._workflow_generation += 1
+        self._cancel_workflow_detail()
+        self._workflow_stale = True
+        self.workflow_has_more = False
+        self._pending_workflow_approval_row = None
+        for row in self.workflow_rows:
+            row.pop("branch_association", None)
+            if row.get("approval_state") == "loading":
+                row.pop("approval_state", None)
+        self._workflow_selected()
+        self._render_workflow_result()
+
+    def _invalidate_workflow_tag_dependencies(self):
+        self._tag_sync_blocked = True
+        self.tag_load_pending = False
+        self._revoke_tag_freshness("Tag 真值需重新核验 / Remote tags need revalidation")
+        self._mark_workflow_stale()
+
     def _queue_workflow_load(self):
-        if not self.repo_info or self.workflow_loaded:
+        if not self.repo_info or self.workflow_loaded or self._initial_fetch_pending:
             return
         self.workflow_load_pending = True
         if not self.busy:
             self.load_workflow_tags(reset=True, update_status=False)
 
-    def load_workflow_tags(self, *, reset, update_status=True):
+    def load_workflow_tags(self, *, reset, update_status=True, revalidate_tags=False):
         if not self.repo_info:
             self.workflow_result.configure(text="先连接仓库 / Connect a repository first")
             return
         if not reset and not (self.workflow_loaded and self.workflow_has_more):
             return
+        if reset and revalidate_tags:
+            self._mark_workflow_stale()
         if self.busy:
             if reset:
                 self.workflow_load_pending = True
+                self._workflow_revalidate_pending |= revalidate_tags
             return
         self.workflow_load_pending = False
+        self._workflow_revalidate_pending = False
         workflow_name = self.workflow_name.get().strip()
         if not workflow_name:
             workflow_name = default_workflow_name(self.repo_info["repository"])
             self.workflow_name.set(workflow_name)
         self._run_async("读取 Workflow Tag 和部署状态… / Loading workflow tags and deployments…",
-                        lambda: self.backend.list_workflow_tag_runs(reset=reset, workflow_name=workflow_name),
+                        lambda: self.backend.list_workflow_tag_runs(reset=reset, workflow_name=workflow_name,
+                                                                    revalidate_tags=revalidate_tags),
                          lambda result: self._workflow_tags_loaded(result, reset=reset,
                                                                     update_status=update_status),
-                         on_error=lambda error: self._workflow_load_failed(
-                             error, reset=reset, update_status=update_status),
-                        update_status=update_status)
+                         on_error=lambda error: self._workflow_load_failed(error, reset=reset,
+                             update_status=update_status, revalidate_tags=revalidate_tags),
+                         update_status=update_status, read_only=True)
 
     @staticmethod
     def _workflow_job_groups(run):
@@ -1119,25 +1296,6 @@ class DesktopApp(tk.Tk):
         # environment stays visible in the width-limited summary column.
         groups["failed"].sort(key=lambda item: item[1] == "cancelled")
         return groups
-
-    @staticmethod
-    def _workflow_compact(values):
-        text = ", ".join(values)
-        return text if len(text) <= 150 else text[:147] + "…"
-
-    @classmethod
-    def _workflow_branch_summary(cls, branches):
-        if not branches.get("available"):
-            return "未能关联 / unavailable"
-        exact = branches.get("exact", [])
-        related = branches.get("related", [])
-        if exact:
-            return f"头匹配 {branches.get('exact_count', len(exact))}: " + cls._workflow_compact(
-                ["origin/" + name for name in exact])
-        if related:
-            return f"关联 {branches.get('related_count', len(related))}: " + cls._workflow_compact(
-                ["origin/" + name for name in related])
-        return "无关联分支 / No reachable branches"
 
     @staticmethod
     def _workflow_local_time(value):
@@ -1264,7 +1422,10 @@ class DesktopApp(tk.Tk):
                 restore = self._workflow_run_identity(selected_row)
             self._clear_workflow_rows()
             self.workflow_refreshed_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+        if result.get("tags_fresh") is False and self.tags_fresh:
+            self._revoke_tag_freshness("Tags 未同步；需刷新 / Tags not synchronized; refresh required")
         self.workflow_loaded = True
+        self._workflow_stale = False
         self._workflow_load_error = False
         self.workflow_has_more = bool(result.get("has_more"))
         self._workflow_snapshot_notices = tuple(message for condition, message in (
@@ -1355,6 +1516,8 @@ class DesktopApp(tk.Tk):
                  "仅在已加载记录内筛选 / Filters apply only to loaded records. "
                  "仅匹配当前远端 Tag 和目标提交、每 Tag 一个运行；状态不会自动更新，Job 成功不代表当前环境版本。 "
                  "/ Current remote tags and target commits only, one run per tag; not live. Job success does not identify the current deployment."]
+        if self._workflow_stale:
+            lines.append("Workflow 数据过期；请刷新后再加载更多 / Workflow data is stale; use Workflow Refresh.")
         if self._workflow_load_error:
             lines.append("Workflow 加载失败；已有数据显示可能已过时 / Load failed; displayed data may be stale")
         elif not shown:
@@ -1365,19 +1528,21 @@ class DesktopApp(tk.Tk):
             else:
                 lines.append(WORKFLOW_EMPTY)
         jobs_unavailable = sum(bool(row.get("jobs_error")) for row in self.workflow_rows)
-        branches_unavailable = sum(not (row.get("branches") or {}).get("available") for row in self.workflow_rows)
         lines.extend(self._workflow_snapshot_notices)
         if jobs_unavailable:
             lines.append(f"{jobs_unavailable} 条的部署 Job 未能读取，可刷新重试 / Jobs unavailable for {jobs_unavailable} runs.")
-        if branches_unavailable:
-            lines.append(f"{branches_unavailable} 条的分支关联不可用 / Branch associations unavailable for {branches_unavailable} runs.")
         self.workflow_result.configure(text="\n".join(lines))
 
-    def _workflow_load_failed(self, error, *, reset=True, update_status=True):
+    def _workflow_load_failed(self, error, *, reset=True, update_status=True, revalidate_tags=False):
         self.workflow_load_pending = False
         self._workflow_load_error = True
-        if reset:
+        if error.code == "workflow_stale":
+            self._invalidate_workflow_tag_dependencies()
+        elif reset:
+            self._mark_workflow_stale()
             self.workflow_has_more = False  # The previous backend cursor may no longer be valid.
+        if revalidate_tags and error.code != "workflow_stale":
+            self._revoke_tag_freshness("Tag 真值需重新核验 / Remote tags need revalidation")
         if update_status:
             self.status.set(error.message)
         self._workflow_selected()
@@ -1395,6 +1560,9 @@ class DesktopApp(tk.Tk):
         if self._pending_workflow_approval_row is not row:
             self._pending_workflow_approval_row = None
         if self._workflow_selected_index != iid:
+            if self._workflow_selected_index is not None:
+                self.workflow_rows[int(self._workflow_selected_index)].pop("branch_association", None)
+            self._cancel_workflow_detail()
             self.workflow_show_related.set(False)
             self._workflow_selected_index = iid
         if row is None:
@@ -1471,30 +1639,198 @@ class DesktopApp(tk.Tk):
             "Job 成功不保证环境当前仍运行该版本。 / ✓ means this job's Argo sync and health checks succeeded; unconfirmed sync is not a failure, and job success does not prove the environment still runs this version.")
         self._add_workflow_detail_card("部署 Job / Deployment jobs", job_lines)
 
-        branches = row.get("branches") or {}
+        branches = row.get("branch_association") or {}
+        exact = branches.get("exact", self._workflow_local_exact(row))
+        exact_count = branches.get("exact_count", len(exact))
+        preview_checked = self._workflow_preview_key == self._workflow_detail_key(row)
         branch_lines = []
-        if not branches.get("available"):
-            branch_lines.append("关联分支不可用（可能未 Fetch 到该提交） / Branch association unavailable (commit may not be fetched)")
+        if row.get("sha") and (not preview_checked or self._workflow_preview_state != "readable"):
+            branch_lines.append("本地精确预览待复核或仅部分可用 / Local tip preview not verified or partial; last observed matches")
+        branch_lines.append(f"已知分支头匹配（{exact_count}） / Known branch-tip matches ({exact_count}): "
+                            + (", ".join("origin/" + name for name in exact[:100]) or "—"))
+        if exact_count > min(len(exact), 100):
+            branch_lines.append(f"分支头匹配列表已截断，共 {exact_count} 个 / Tip match list truncated ({exact_count} known)")
+        state = branches.get("status")
+        if (self._workflow_stale or state == "unavailable" or not row.get("sha")
+                or (preview_checked and self._workflow_preview_state == "unavailable")):
+            branch_lines.append("关联分支不可用 / Branch association unavailable")
+            if preview_checked and self._workflow_preview_state == "unavailable" and not self._workflow_stale:
+                branch_lines.append("展开其他关联分支以重试 / Expand other reachable branches to retry")
+        elif state is None:
+            branch_lines.append("查询中 / Looking up reachable history" if self._pending_workflow_detail and preview_checked else
+                                "仅精确匹配，历史未覆盖 / Exact only; history not covered")
         else:
-            exact = branches.get("exact", [])
-            exact_count = branches.get("exact_count", len(exact))
-            branch_lines.append(f"已 Fetch 的分支头匹配（{exact_count}） / Fetched branch-tip matches ({exact_count}): "
-                                + (", ".join("origin/" + name for name in exact) or "—"))
-            if exact_count > len(exact):
-                branch_lines.append(f"分支头匹配列表已截断，共 {exact_count} 个 / Tip match list truncated ({exact_count} total)")
             related = branches.get("related", [])
-            count = branches.get("related_count", 0)
+            count = branches.get("related_count", len(related))
+            known = state == "complete" and not branches.get("truncated")
             if self.workflow_show_related.get() or not exact:
-                branch_lines.append(f"其他关联分支（关联 {count}） / Other associated branches ({count}): "
-                                    + (", ".join("origin/" + name for name in related) or "—"))
-                if count > len(related):
-                    branch_lines.append(f"关联分支列表已截断，共 {count} 个 / Association list truncated ({count} total)")
+                branch_lines.append(f"其他已知关联分支（关联 {count}） / Other known associated branches ({count}): "
+                                    + (", ".join("origin/" + name for name in related[:100])
+                                       or ("无 / None" if known else "未知 / Unknown")))
+                if count > min(len(related), 100) or branches.get("truncated"):
+                    branch_lines.append("关联列表已截断 / Association list truncated")
             else:
-                branch_lines.append(f"其他关联分支（关联 {count}） / Other associated branches ({count})（可展开 / expand to view）")
+                branch_lines.append(f"其他已知关联分支（关联 {count}） / Other known associated branches ({count})（可展开 / expand）")
+            if not known:
+                branch_lines.append("历史关联仅部分可用 / History coverage is partial")
         branch_lines.append("关联分支不代表 Tag 创建来源。 / Branch associations do not prove where the tag was created.")
         self._add_workflow_detail_card("分支关联 / Branch associations", branch_lines)
 
         self._update_controls()
+        self._schedule_workflow_detail(row)
+
+    def _workflow_local_exact(self, row):
+        sha = row.get("sha")
+        if not sha:
+            return []
+        shas = self.remote_branch_shas if self._workflow_exact_override is None else self._workflow_exact_override
+        return sorted((name for name, tip in shas.items() if tip and tip.casefold() == sha.casefold()),
+                      key=lambda name: (name.casefold(), name))
+
+    def _cancel_workflow_detail(self):
+        self._workflow_detail_scope += 1
+        self._pending_workflow_detail = None
+        self._workflow_preview_key = None
+        self._workflow_preview_snapshot = None
+        if self._workflow_detail_after_id:
+            self.after_cancel(self._workflow_detail_after_id)
+            self._workflow_detail_after_id = None
+
+    def _leave_workflow_details(self):
+        self._cancel_workflow_detail()
+        self._pending_workflow_approval_row = None
+        _, row = self._workflow_visible_selection()
+        if row is not None:
+            row.pop("branch_association", None)
+
+    def _workflow_related_changed(self):
+        _, row = self._workflow_visible_selection()
+        if row is not None and self.workflow_show_related.get():
+            association = row.get("branch_association", {})
+            retry_association = association.get("status") in ("partial", "unavailable")
+            if (retry_association or (self._workflow_preview_key == self._workflow_detail_key(row)
+                                      and self._workflow_preview_state == "unavailable")):
+                # Only explicit expansion retries a failed probe for this row.
+                # Invalidating the ticket also discards any obsolete completion.
+                self._cancel_workflow_detail()
+                row.pop("branch_association", None)
+        if not self.workflow_show_related.get() and row is not None and self._workflow_local_exact(row):
+            self._cancel_workflow_detail()
+            row.pop("branch_association", None)
+        self._workflow_selected()
+
+    def _workflow_detail_key(self, row):
+        return (self._connection_generation, self._workflow_generation, self._workflow_detail_scope,
+                *self._workflow_run_identity(row), row.get("sha"))
+
+    def _workflow_detail_current(self, ticket):
+        row, key, _recover = ticket
+        return (self.notebook.select() == str(self.workflow_tab) and not self._workflow_stale
+                and self._workflow_visible_selection()[1] is row and self._workflow_detail_key(row) == key)
+
+    def _schedule_workflow_detail(self, row, *, recover=True):
+        key = self._workflow_detail_key(row)
+        if (self._workflow_stale or not self.repo_info or self._pending_workflow_detail
+                or self._workflow_detail_after_id or not row.get("sha") or "branch_association" in row
+                or self.notebook.select() != str(self.workflow_tab)
+                or (self._workflow_preview_key == key and (self._workflow_preview_state == "unavailable"
+                    or (self._workflow_local_exact(row) and not self.workflow_show_related.get())))):
+            return
+        ticket = row, key, recover
+
+        def ready():
+            self._workflow_detail_after_id = None
+            if self._workflow_detail_current(ticket):
+                self._pending_workflow_detail = ticket
+                self._load_workflow_detail()
+
+        self._workflow_detail_after_id = self.after_idle(ready)
+
+    def _load_workflow_detail(self):
+        ticket = self._pending_workflow_detail
+        if self.busy or not ticket:
+            return
+        if not self._workflow_detail_current(ticket):
+            self._pending_workflow_detail = None
+            return
+        row, key, recover = ticket
+        run_id, attempt, sha = key[-3:]
+
+        def preview_failed(_error):
+            if self._workflow_detail_current(ticket):
+                self._pending_workflow_detail = None
+                self._workflow_preview_key = key
+                self._workflow_preview_state = "unavailable"
+                self.workflow_show_related.set(False)
+                self._workflow_selected()
+
+        def preview_loaded(result):
+            if not self._workflow_detail_current(ticket):
+                return
+            if not self._valid_tag_view(result):
+                preview_failed(None)
+                return
+            self._apply_preview_branch_gate(result)
+            if self.tags_fresh and not result.get("tags_fresh"):
+                self._tag_sync_blocked = True
+                self._revoke_tag_freshness("Tags 未同步；请刷新 / Tags not synchronized; refresh required")
+            if result.get("workflow_stale"):
+                self._mark_workflow_stale()
+                return
+            historical = self._preview_has_historical_branches(result)
+            if historical:
+                self._workflow_exact_override = self.remote_branch_shas.copy()
+            if historical or result.get("cache_state") == "unavailable" or not result.get("snapshot"):
+                preview_failed(None)
+                return
+            self._pending_workflow_detail = None
+            self._workflow_exact_override = self._observe_preview_branches(result)
+            self._workflow_preview_key = key
+            self._workflow_preview_state = result.get("cache_state", "unavailable")
+            self._workflow_preview_snapshot = result.get("snapshot")
+            self._schedule_workflow_detail(row, recover=recover)
+            self._workflow_selected()
+
+        if self._workflow_preview_key != key:
+            self._run_async("复核运行的本地分支头 / Revalidating local tips for this run",
+                            lambda: self.backend.list_branch_tags(sync=False), preview_loaded, on_error=preview_failed,
+                            update_status=False, read_only=True, association=True, refresh_activity=False)
+            return
+
+        def recheck_context():
+            self._workflow_preview_key = None
+            self._schedule_workflow_detail(row, recover=False)
+            self._workflow_selected()
+
+        def loaded(result):
+            if self._workflow_detail_current(ticket):
+                self._pending_workflow_detail = None
+                if result.get("snapshot") != self._workflow_preview_snapshot and result.get("status") != "unavailable":
+                    if recover:
+                        recheck_context()
+                        return
+                    result = {"status": "unavailable"}
+                row["branch_association"] = result
+                self._workflow_selected()
+
+        def failed(error):
+            if not self._workflow_detail_current(ticket):
+                return
+            self._pending_workflow_detail = None
+            if error.code == "workflow_stale":
+                self._invalidate_workflow_tag_dependencies()
+            elif error.code == "workflow_unverified":
+                self._mark_workflow_stale()
+            elif error.code == "snapshot_changed" and recover:
+                recheck_context()
+            else:
+                loaded({"status": "unavailable"})
+
+        self._run_async("查询运行提交的本地可达分支 / Looking up local branches for this run",
+                        lambda: self.backend.tag_branch_associations(run_id=run_id, attempt=attempt, sha=sha),
+                        loaded, on_error=failed, update_status=False, read_only=True, association=True,
+                        refresh_activity=False)
+        self._workflow_selected()
 
     def _workflow_mouse_selected(self, event):
         tree = self.workflow_list
@@ -1506,7 +1842,8 @@ class DesktopApp(tk.Tk):
 
     def _authorize_workflow_approvals(self, iid):
         selected, row = self._workflow_visible_selection()
-        if row is not None and iid == selected and row.get("approval_state", "not_loaded") == "not_loaded":
+        if (not self._workflow_stale and row is not None and iid == selected
+                and row.get("approval_state", "not_loaded") == "not_loaded"):
             self._queue_workflow_approvals(row)
 
     def _queue_workflow_approvals(self, row):
@@ -1522,9 +1859,11 @@ class DesktopApp(tk.Tk):
         self._pending_workflow_approval_row = None
         row["approval_state"] = "loading"
         repository = self.repo_info["repository"]
+        generation = self._workflow_generation
 
         def still_current():
-            return (self.repo_info and self.repo_info.get("repository") == repository
+            return (generation == self._workflow_generation and self.repo_info
+                    and self.repo_info.get("repository") == repository
                     and any(item is row for item in self.workflow_rows))
 
         def rerender_if_selected():
@@ -1553,10 +1892,13 @@ class DesktopApp(tk.Tk):
                 return
             row["approval_state"] = "unavailable"
             self.status.set(error.message)
-            rerender_if_selected()
+            if error.code == "workflow_stale":
+                self._invalidate_workflow_tag_dependencies()
+            else:
+                rerender_if_selected()
 
         self._run_async("读取环境审批记录… / Loading environment review history…",
-                        lambda: self.backend.workflow_run_approvals(run_id), loaded, on_error=failed)
+                        lambda: self.backend.workflow_run_approvals(run_id), loaded, on_error=failed, read_only=True)
         rerender_if_selected()
 
     def _open_workflow_run(self):
@@ -1567,11 +1909,226 @@ class DesktopApp(tk.Tk):
 
     def _tag_branch_filter_changed(self, *_args):
         self._tag_branch_default_active = False
+        self._queue_tag_preview(debounce=True)
         self._render_branch_tags()
 
     def _tag_filter_changed(self, *_args):
         self.tag_show_related.set(False)
+        self._queue_tag_preview(debounce=True)
         self._render_branch_tags()
+        self._update_controls()
+
+    @staticmethod
+    def _tag_time_key(tag):
+        return (-(tag.get("created_epoch") or 0), tag["name"].casefold(), tag["name"])
+
+    def _matching_tags(self):
+        query = self.tag_search.get().strip().casefold()
+        return [tag for tag in self._tag_names if query in tag["name"].casefold()]
+
+    def _tag_related_changed(self):
+        # Explicit expansion/retry may repeat incomplete targets, never successful coverage.
+        if self.tag_show_related.get():
+            self._tag_history = {sha: data for sha, data in self._tag_history.items()
+                                 if data.get("status") == "complete" and not data.get("truncated")}
+        self._queue_tag_preview()
+        self._render_branch_tags()
+
+    def _cancel_tag_history(self):
+        self._tag_history_scope += 1
+        self._pending_tag_history = None
+        self._pending_tag_preview = None
+        self._tag_preview_checking = False
+        if self._tag_history_after_id:
+            self.after_cancel(self._tag_history_after_id)
+            self._tag_history_after_id = None
+
+    def _leave_tag_details(self):
+        self._cancel_tag_history()
+
+    def _invalidate_tag_associations(self):
+        self._cancel_tag_history()
+        self._tag_snapshot_generation += 1
+        self._tag_snapshot = None
+
+    def _queue_tag_preview(self, *, debounce=False, recover=True):
+        self._cancel_tag_history()
+        if not self.repo_info or not self._tag_tab_is_selected() or self._initial_fetch_pending:
+            return
+        scope = (self._connection_generation, self._tag_snapshot_generation, self._tag_history_scope)
+        self._tag_preview_checking = True
+
+        def ready():
+            self._tag_history_after_id = None
+            if self._tag_history_current(scope):
+                self._pending_tag_preview = scope, recover
+                self._load_tag_preview()
+
+        self._tag_history_after_id = self.after(250, ready) if debounce else self.after_idle(ready)
+
+    def _load_tag_preview(self):
+        if self.busy or self._pending_tag_preview is None:
+            return
+        scope, recover = self._pending_tag_preview
+        self._pending_tag_preview = None
+        if not self._tag_history_current(scope):
+            return
+
+        def failed(_error):
+            if self._tag_history_current(scope):
+                self._tag_preview_checking = False
+                self._tag_preview_failed = True
+                self.tags_fresh = False
+                self._tag_sync_blocked = True  # Browsing must never retry with a Fetch.
+                self._render_branch_tags(preserve_scroll=True)
+
+        def loaded(result):
+            if not self._tag_history_current(scope):
+                return
+            if not self._valid_tag_view(result):
+                failed(None)
+                return
+            self._apply_preview_branch_gate(result)
+            if result.get("workflow_stale"):
+                self._mark_workflow_stale()
+            if result.get("cache_state") == "unavailable":
+                failed(None)
+                return
+            snapshot = result.get("snapshot")
+            frozen = (not result.get("tags_fresh") and snapshot == self._tag_snapshot
+                      and (self.tags_fresh or (self._tag_preview_failed and result.get("cache_state") == "partial")))
+            if frozen or self._preview_has_historical_branches(result):
+                # BE may return its last display snapshot after a failed read.
+                failed(None)
+                return
+            self._observe_preview_branches(result)
+            if self.tags_fresh and not result.get("tags_fresh"):
+                self._tag_sync_blocked = True
+            self._tag_freshness_notice = ""
+            self._branch_tags_loaded(result, schedule_history=False)
+            self._schedule_tag_history(debounce=False, recover=recover)
+
+        self._run_async("复核本地 Tag 预览 / Revalidating local Tag preview",
+                        lambda: self.backend.list_branch_tags(sync=False), loaded, on_error=failed,
+                        update_status=False, read_only=True, association=True, refresh_activity=False)
+
+    def _apply_preview_branch_gate(self, result):
+        # A frozen display can contain the old names and SHA values even after
+        # BE revoked branch freshness. The negative signal is independent of
+        # Tag freshness, and a local read must never re-arm Compare or PR.
+        if result.get("branches_fresh") is False:
+            self._invalidate_preview_branch_gate()
+
+    def _invalidate_preview_branch_gate(self):
+        if self.remote_fresh:
+            self.remote_fresh = False
+            self._invalidate_selection()
+
+    def _observe_preview_branches(self, result):
+        observed = {branch["name"]: branch["sha"] for branch in result["branches"]}
+        # The branch gate has already consumed an explicit BE signal. Only
+        # fall back to row comparison when no independent signal was supplied.
+        if (self.remote_fresh and result.get("branches_fresh") is None
+                and self._preview_branches_differ(observed, limited=result.get("limited"))):
+            self._invalidate_preview_branch_gate()
+        return observed
+
+    def _preview_has_historical_branches(self, result):
+        if not (self.remote_fresh and result.get("branches_fresh") is True
+                and result.get("cache_state") == "partial" and not result.get("tags_fresh")):
+            return False
+        # Partial Tag rows that disagree with independently verified branches
+        # are last-observed display data, not inputs for a new association.
+        observed = {branch["name"]: branch["sha"] for branch in result["branches"]}
+        return self._preview_branches_differ(observed, limited=result.get("limited"))
+
+    def _preview_branches_differ(self, observed, *, limited):
+        return (any(self.remote_branch_shas.get(name) != sha for name, sha in observed.items())
+                or (not limited and observed != self.remote_branch_shas))
+
+    def _schedule_tag_history(self, *, recover=True, debounce=True):
+        if (not self._tag_snapshot or not self._tag_tab_is_selected()
+                or self._tag_preview_checking or self._tag_preview_failed
+                or self._pending_tag_history or self._tag_history_after_id):
+            return
+        query = self.tag_search.get().strip()
+        if not query and not self.tag_show_related.get():
+            return
+        targets = tuple(dict.fromkeys(tag["sha"].casefold() for tag in self._matching_tags() if tag.get("sha")))
+        if not any(sha not in self._tag_history for sha in targets):
+            return
+        scope = (self._connection_generation, self._tag_snapshot_generation, self._tag_history_scope)
+
+        def ready():
+            self._tag_history_after_id = None
+            if self._tag_history_current(scope):
+                self._pending_tag_history = scope, iter(targets), recover
+                self._load_next_tag_history()
+
+        # Always let the new exact view paint before queuing the first lookup.
+        self._tag_history_after_id = self.after(250, ready) if query and debounce else self.after_idle(ready)
+
+    def _tag_history_current(self, scope):
+        return (self._tag_tab_is_selected() and scope == (self._connection_generation,
+                self._tag_snapshot_generation, self._tag_history_scope))
+
+    def _load_next_tag_history(self):
+        if self.busy or self._pending_tag_history is None:
+            return
+        scope, targets, recover = self._pending_tag_history
+        if not self._tag_history_current(scope):
+            self._pending_tag_history = None
+            return
+        sha = next((target for target in targets if target not in self._tag_history), None)
+        if sha is None:
+            self._pending_tag_history = None
+            self._render_branch_tags(preserve_scroll=True)
+            return
+        snapshot = self._tag_snapshot
+
+        def loaded(result):
+            if self._tag_history_current(scope):
+                if result.get("snapshot") != snapshot:
+                    failed(DesktopBackendError("snapshot_changed", "Local refs changed."))
+                    return
+                self._tag_history[sha] = result
+                self._render_branch_tags(preserve_scroll=True)
+
+        def failed(error):
+            if not self._tag_history_current(scope):
+                return
+            if error.code == "snapshot_changed":
+                self._pending_tag_history = None
+                self._local_refs_changed()
+                self._tag_preview_failed = True
+                if recover:
+                    self._queue_tag_preview(recover=False)
+                self._render_branch_tags(preserve_scroll=True)
+            else:
+                self._tag_history[sha] = {"status": "unavailable"}
+                self._render_branch_tags(preserve_scroll=True)
+
+        self._run_async("查询本地可达分支 / Looking up local reachable branches",
+                        lambda: self.backend.tag_branch_associations(snapshot=snapshot, sha=sha), loaded,
+                        on_error=failed, update_status=False, read_only=True, association=True,
+                        refresh_activity=False)
+        self._render_branch_tags(preserve_scroll=True)
+
+    def _local_refs_changed(self):
+        self.remote_fresh = self.tags_fresh = False
+        self._tag_sync_blocked = True
+        self._invalidate_selection()
+        self._invalidate_tag_associations()
+        self._tag_history.clear()
+        self._workflow_exact_override = {}
+        self._tag_freshness_notice = "本地引用已变化；请刷新后再写入 / Local refs changed; refresh before writing"
+        self._render_branch_tags(preserve_scroll=True)
+
+    def _revoke_tag_freshness(self, notice):
+        self.tags_fresh = False
+        self._invalidate_tag_associations()
+        self._tag_freshness_notice = notice
+        self._render_branch_tags(preserve_scroll=True)
         self._update_controls()
 
     @staticmethod
@@ -1600,8 +2157,6 @@ class DesktopApp(tk.Tk):
         return "break"
 
     def _render_branch_tags(self, *, preserve_scroll=False):
-        current_message = str(self.tag_result.cget("text"))
-        stale_message = current_message if not self.tags_fresh and "过期" in current_message else ""
         position = self.tag_list.yview()[0] if preserve_scroll else 0.0
         self.tag_list.delete("all")
         self.tag_header.delete("all")
@@ -1619,37 +2174,51 @@ class DesktopApp(tk.Tk):
         # The default branch filter is suspended for Tag searches, but an
         # explicitly entered branch filter continues to narrow the results.
         effective_branch_query = "" if tag_query and self._tag_branch_default_active else branch_query
+        matches = self._matching_tags()
+        if tag_query:
+            candidates = tuple(tag["name"] for tag in matches)
+            if self.tag_candidates.get(0, "end") != candidates:
+                self.tag_candidates.delete(0, "end")
+                self.tag_candidates.insert("end", *candidates)
+            self.tag_candidate_frame.grid() if candidates else self.tag_candidate_frame.grid_remove()
+        else:
+            self.tag_candidate_frame.grid_remove()
+        matching_targets = {tag["sha"].casefold() for tag in matches if tag.get("sha")}
+        use_history = bool(tag_query or self.tag_show_related.get())
+        related_by_branch = {}
+        if use_history:
+            for sha in matching_targets:
+                known = self._tag_history.get(sha, {})
+                tags = [tag for tag in self._tag_exact_by_sha[sha] if tag_query in tag["name"].casefold()]
+                for name in known.get("related", []):
+                    related_by_branch.setdefault(name, []).extend(tags)
         exact = []
         related = []
         for branch in self.branch_tag_data:
             name = branch.get("name", "")
-            tags = branch.get("tags", [])
             if effective_branch_query and not self._matches_branch_filter(name, effective_branch_query):
                 continue
-            if tag_query:
-                matching_tags = [tag for tag in tags if tag_query in tag.get("name", "").casefold()]
-                if not matching_tags:
-                    continue
-                branch_sha = branch.get("sha", "").casefold()
-                tip_tags = [tag for tag in matching_tags if branch_sha
-                            and isinstance(tag.get("sha"), str) and tag["sha"].casefold() == branch_sha]
-                tip_match = bool(tip_tags)
-                shown_tags = matching_tags[:5]
-                if tip_match and not any(tag in tip_tags for tag in shown_tags):
-                    shown_tags = matching_tags[:4] + [tip_tags[0]]
-                (exact if tip_match else related).append((branch, shown_tags, tip_match))
-            else:
-                pom_branch = bool(self.repo_info and uses_pom_tag_suggestion(self.repo_info.get("repository"), name))
-                if not tags and (not branch_query or self._tag_branch_default_active) and not pom_branch:
-                    continue
-                exact.append((branch, tags[:5], False))
-        visible = exact + (related if tag_query and self.tag_show_related.get() else [])
+            branch_sha = (branch.get("sha") or "").casefold()
+            tip_tags = [tag for tag in self._tag_exact_by_sha.get(branch_sha, ())
+                        if tag_query in tag["name"].casefold()]
+            tags = sorted(tip_tags + related_by_branch.get(name, []), key=self._tag_time_key)
+            pom_branch = bool(self.repo_info and uses_pom_tag_suggestion(self.repo_info.get("repository"), name))
+            if not tags and (tag_query or ((not branch_query or self._tag_branch_default_active) and not pom_branch)):
+                continue
+            shown_tags = tags[:5]
+            if tag_query and tip_tags and not any(tag in shown_tags for tag in tip_tags):
+                shown_tags[-1] = tip_tags[0]
+            latest = tags[0].get("created_epoch") if tags else None
+            entry = branch, shown_tags, bool(tip_tags), -(latest or 0)
+            (exact if tip_tags or not tag_query else related).append(entry)
+        order = lambda item: (item[3], item[0]["name"].casefold(), item[0]["name"])
+        visible = sorted(exact, key=order) + sorted(related, key=order)
         rendered = 0
         y = 0
-        for branch, shown_tags, tip_match in visible:
+        for branch, shown_tags, tip_match, _latest in visible:
             name = branch.get("name", "")
-            tag_names = ", ".join(tag.get("name", "") for tag in shown_tags) or "— 无 Tag / no tags —"
-            relation = ("分支头匹配 / Fetched tip match" if tip_match else
+            tag_names = ", ".join(tag["name"] for tag in shown_tags) or "— 未知是否有可达 Tag / Reachable tags unknown —"
+            relation = ("分支头匹配 / Fetched tip match" if tag_query and tip_match else
                         "关联分支 / Reachable branch" if tag_query else "")
             branch_label = f"origin/{name}" + ("\n" + relation if relation else "")
             branch_item = self.tag_list.create_text(
@@ -1670,23 +2239,48 @@ class DesktopApp(tk.Tk):
             y = row_bottom + 1
         self.tag_list.configure(scrollregion=(0, 0, width, max(y, 1)))
         self.tag_list.yview_moveto(position)
-        if not self.branch_tag_data:
-            self.tag_result.configure(text="尚未加载分支 Tag / Branch tags have not been loaded")
-        elif tag_query:
-            scope = "（搜索全部分支）" if self._tag_branch_default_active else "（按 Branch 筛选）"
-            self.tag_result.configure(
-                text=f"{scope} 分支头匹配 {len(exact)} 个，其他关联分支 {len(related)} 个；"
-                     "可勾选显示关联分支。匹配不代表创建来源。 / "
-                     f"{len(exact)} fetched tip matches, {len(related)} other reachable branches")
+        coverage_limited = (self._tag_limited or self._tag_cache_state in ("partial", "unavailable")
+                            or any(not tag.get("sha") for tag in matches))
+        outcomes = [self._tag_history.get(sha) for sha in matching_targets] if use_history else []
+        missing = bool(matching_targets) and (not use_history or None in outcomes)
+        incomplete = coverage_limited or any(item and (item.get("status") != "complete" or item.get("truncated"))
+                                              for item in outcomes)
+        if self._tag_preview_checking:
+            coverage = "正在复核；仅显示上次观察 / Checking local refs; last observed view"
+        elif self._tag_preview_failed:
+            coverage = "本地复核不可用；仅显示上次观察 / Local revalidation unavailable; last observed view"
+        elif self._pending_tag_history or self._tag_history_after_id:
+            coverage = "正在查询可达历史 / Looking up reachable history"
+        elif incomplete:
+            coverage = "关联部分不可用或受限 / Associations partial, unavailable or limited"
+        elif missing or not self._tag_snapshot:
+            coverage = "仅精确匹配，历史未覆盖 / Exact only; history not covered"
         else:
-            self.tag_result.configure(
-                text=f"找到 {rendered} 个匹配分支；每行最多 5 个关联 Tag（不代表创建分支） / "
-                     f"{rendered} matching branches; up to 5 reachable tags per row")
-        if stale_message:
-            self.tag_result.configure(text=stale_message)
+            coverage = "已覆盖当前范围 / Current scope covered"
+        if (not self._tag_preview_checking and not self._tag_preview_failed and
+                not missing and not incomplete and self._tag_snapshot):
+            for row in self.tag_rows.values():
+                if not row["branch"].get("sha"):
+                    continue
+                if row["tags"].startswith("— 未知"):
+                    row["tags"] = "— 无 Tag / no tags —"
+                    self.tag_list.itemconfigure(row["tag_item"], text=row["tags"])
+        cache_notice = {"missing": "无本地 Tag 缓存 / No local Tag cache",
+                        "unavailable": "本地 Tag 缓存不可用 / Local Tag cache unavailable",
+                        "partial": "仅部分本地 Tag 缓存可用 / Partial local Tag cache"}.get(self._tag_cache_state)
+        freshness = ("缓存预览 / Cached preview" if self._tag_preview_checking or self._tag_preview_failed else
+                    self._tag_freshness_notice or ("Tags 已同步 / Tags synchronized" if self.tags_fresh else
+                    "本地缓存，未同步 / Local cache, not synchronized"))
+        counts = (f"已知 Tag 候选 / Known tag candidates: {len(matches)} · 已知分支头匹配 / Known tip matches: {len(exact)}"
+                  + (f" · 已知其他可达 / Known other reachable: {len(related)}"
+                     if related or not (missing or incomplete or self._tag_preview_checking or self._tag_preview_failed) else "")
+                  if tag_query else f"显示分支 / Branches shown: {rendered} · 每行最多 / Up to 5 Tags per row")
+        self.tag_result.configure(text=" · ".join(filter(None, (self._tag_operation_notice, freshness, cache_notice, coverage, counts,
+            "关联不代表创建来源 / Associations do not prove tag origin"))))
 
     def _tag_list_click(self, event):
-        if self.busy or not self.repo_info or not self.remote_fresh or not self.tags_fresh:
+        if (self.busy or self._tag_preview_checking or self._tag_preview_failed or not self.repo_info
+                or not self.remote_fresh or not self.tags_fresh):
             return
         x = self.tag_list.canvasx(event.x)
         y = self.tag_list.canvasy(event.y)
@@ -1697,12 +2291,14 @@ class DesktopApp(tk.Tk):
 
     def confirm_create_tag(self, branch_info):
         branch = branch_info.get("name", "")
-        target_sha = self.remote_branch_shas.get(branch, branch_info.get("sha", ""))
-        if self.busy or not self.repo_info or not self.remote_fresh or not self.tags_fresh or not branch or not target_sha:
+        target_sha = self.remote_branch_shas.get(branch)
+        if (self.busy or self._tag_preview_checking or self._tag_preview_failed or not self.repo_info
+                or not self.remote_fresh or not self.tags_fresh or not branch or not target_sha):
             self.tag_result.configure(text="请先 Fetch 并选择有效远程分支 / Fetch and select a valid remote branch first")
             return
         tag_name = tk.StringVar()
         dialog = tk.Toplevel(self)
+        self._tag_dialog = dialog
         dialog.title("创建远端 Tag / Create remote tag")
         dialog.transient(self)
         dialog.geometry("600x280")
@@ -1727,19 +2323,26 @@ class DesktopApp(tk.Tk):
         pom_suggestion = uses_pom_tag_suggestion(self.repo_info["repository"], branch)
         refresh_suggestion = branch == "env-d1"
         pending = {"suggestion": pom_suggestion or refresh_suggestion or branch in self.tag_suggestion_branches}
+        generation = self._connection_generation
+
+        def current_target():
+            return (generation == self._connection_generation and self.remote_fresh and self.tags_fresh
+                    and not self._tag_preview_checking and not self._tag_preview_failed
+                    and self.remote_branch_shas.get(branch) == target_sha)
 
         def update_create_button(*_args):
             if dialog.winfo_exists():
-                create_button.configure(state="normal" if tag_name.get().strip() and not pending["suggestion"] else "disabled")
+                create_button.configure(state="normal" if tag_name.get().strip() and not pending["suggestion"]
+                                        and current_target() else "disabled")
 
         def confirm():
             name = tag_name.get().strip()
-            if not name or pending["suggestion"]:
+            if not name or pending["suggestion"] or not current_target() or self.busy:
                 return
             dialog.destroy()
             self._run_async(
                 "检查远端 Tag 重名并创建… / Checking for a remote tag name conflict…",
-                lambda: self.backend.create_remote_tag(branch, name, confirmed=True),
+                lambda: self.backend.create_remote_tag(branch, name, expected_sha=target_sha, confirmed=True),
                 self._tag_created,
                 on_error=self._tag_create_failed,
             )
@@ -1764,8 +2367,20 @@ class DesktopApp(tk.Tk):
                                               if refresh_suggestion else
                                               "正在读取整个远端仓库的 Tag… / Checking all origin tags…"))
 
-            def suggestion_loaded(result):
+            def suggestion_work():
+                result = self.backend.suggest_tag_name(branch)
+                view = self.backend.list_branch_tags(sync=False) if result.get("tags_fresh") is True else None
+                return result, view
+
+            def suggestion_loaded(payload):
+                result, view = payload
                 pending["suggestion"] = False
+                if result.get("workflow_stale"):
+                    self._mark_workflow_stale()
+                if view is not None:
+                    self._branch_tags_loaded(view)
+                if result.get("tags_fresh") is False:
+                    self._revoke_tag_freshness("Tags 未同步；请取消并刷新 / Tags not synchronized; cancel and refresh")
                 if not dialog.winfo_exists():
                     return
                 suggestion = result.get("suggestion", "")
@@ -1788,11 +2403,20 @@ class DesktopApp(tk.Tk):
 
             def suggestion_failed(error):
                 pending["suggestion"] = False
+                if error.code in ("branch_unverified", "branch_changed", "repository_changed"):
+                    self._local_refs_changed()
+                    self._mark_workflow_stale()
+                if error.code == "tag_sync_failed" or refresh_suggestion:
+                    self._tag_sync_blocked = True
+                    self._revoke_tag_freshness("Tag 同步失败；取消并刷新 / Tag sync failed; cancel and refresh")
+                    self._mark_workflow_stale()
                 if not dialog.winfo_exists():
                     return
                 suggestion_status.configure(text=(
                     "无法读取 pom.xml 版本，请手动输入 / Could not read pom.xml version; enter a name manually"
                     if pom_suggestion else
+                    "Tag 同步失败，可编辑；请取消并刷新后重新核对 / Tag sync failed; cancel and refresh before confirming"
+                    if refresh_suggestion or error.code == "tag_sync_failed" else
                     "无法读取远端版本，请手动输入 / Could not check origin versions; enter a name manually"))
                 self.status.set(error.message)
                 update_create_button()
@@ -1800,25 +2424,28 @@ class DesktopApp(tk.Tk):
             self._run_async(("读取分支 pom.xml 版本… / Reading branch pom.xml version…" if pom_suggestion else
                              "Fetch 远端 Tag 并读取版本… / Fetching origin tag versions…" if refresh_suggestion else
                              "读取远端 Tag 版本… / Checking origin tag versions…"),
-                            lambda: self.backend.suggest_tag_name(branch), suggestion_loaded,
+                            suggestion_work, suggestion_loaded,
                             on_error=suggestion_failed)
 
     def _tag_created(self, result):
-        self.tags_fresh = False
-        self._reset_workflow_view(preserve_filters=True)
-        self.tag_result.configure(
-            text=f"已在 GitHub 创建 Tag {result.get('tag')} → origin/{result.get('branch')} / "
-                 "Remote tag created at the selected branch tip")
+        self._revoke_tag_freshness("新建 Tag 待同步 / New Tag awaits synchronization")
+        self._mark_workflow_stale()
+        self._tag_operation_notice = (f"已在 GitHub 创建 Tag {result.get('tag')} → origin/{result.get('branch')} / "
+                                      "Remote tag created at the selected branch tip")
+        self._render_branch_tags(preserve_scroll=True)
         self._update_controls()
         self.load_branch_tags()
 
     def _tag_create_failed(self, error):
         if error.code in ("branch_changed", "branch_unverified"):
-            self.remote_fresh = False
-        if error.code in ("tag_exists", "github_write_uncertain"):
-            self.tags_fresh = False
-        self.tag_result.configure(
-            text=f"远端 Tag 创建未成功：{error.message} / Remote Tag creation was not confirmed.")
+            self._local_refs_changed()
+            self._mark_workflow_stale()
+        if error.code in ("tag_exists", "github_write_uncertain", "tag_sync_failed"):
+            self._tag_sync_blocked = True
+            self._revoke_tag_freshness("Tags 已过期；请刷新 / Tags are stale; refresh required")
+            self._mark_workflow_stale()
+        self._tag_operation_notice = f"远端 Tag 创建未成功：{error.message} / Remote Tag creation was not confirmed."
+        self._render_branch_tags(preserve_scroll=True)
         self.status.set(error.message)
         self._update_controls()
         messagebox.showerror(
@@ -1830,12 +2457,17 @@ class DesktopApp(tk.Tk):
 
     def _branch_selection_changed(self, _event=None):
         self._invalidate_selection()
+        if not self.repo_info:
+            return
+        if not self.remote_fresh or self.busy:
+            self._pending_branch_save = True
+            return
+        self._save_branch_selection()
+
+    def _save_branch_selection(self):
+        self._pending_branch_save = False
         base = self._selected_remote_branch(self.base)
         source = self._selected_remote_branch(self.source)
-        if not self.repo_info or not self.remote_fresh or self.busy or not (base or source):
-            if base or source:
-                self.status.set("分支已选择；请按比较按钮 / Branch selected; press Compare")
-            return
         self._run_async("记住此仓库的分支选择… / Remembering branch selection…",
                         lambda: self.backend.remember_branch_selection(base, source),
                         self._branch_selection_saved,
@@ -2148,6 +2780,8 @@ class DesktopApp(tk.Tk):
                         lambda _result: self.status.set("设置已保存；reviewer 下次加载时需重新验证 / Settings saved; reviewers will be revalidated next time"))
 
     def inspect(self):
+        if not self.remote_fresh:
+            return
         base, source = self._selected_remote_branch(self.base), self._selected_remote_branch(self.source)
         self._run_async("检查是否已有匹配的开放 PR… / Inspecting open PRs…",
                         lambda: self.backend.inspect(base, source), self._inspected)
@@ -2291,16 +2925,30 @@ class DesktopApp(tk.Tk):
     def _created(self, result):
         if result.get("created"):
             pr = result.get("pull_request") or {}
-            self.result_url = pr.get("url", "")
+            reviewers = result.get("reviewers") or {}
             copilot = result.get("copilot_review") or {}
+            reviewers_lost_session = reviewers.get("session_invalidated") is True
+            lost_session = reviewers_lost_session or copilot.get("error_code") == "github_auth_failed"
+            if lost_session:
+                # BE already signed out. Clear old repository state before
+                # publishing the confirmed write and its link.
+                self._clear_lost_session(DesktopBackendError(
+                    "github_auth_failed", "GitHub authentication was rejected during the review request."))
+            self.result_url = pr.get("url", "")
+            reviewer_status = ("；审核人请求未确认，请检查 PR / Reviewer request not confirmed; inspect the PR"
+                               if reviewers_lost_session else "")
             copilot_status = (
                 "；Copilot review 已请求 / Copilot review requested"
                 if copilot.get("confirmed") else
                 "；Copilot review 未确认，请检查 PR / Copilot review not confirmed; inspect the PR"
                 if copilot.get("requested") else "")
-            self.pr_result.configure(text=f"PR 已创建 #{pr.get('number')} / Pull request created{copilot_status}")
+            self.pr_result.configure(
+                text=f"PR 已创建 #{pr.get('number')} / Pull request created{reviewer_status}{copilot_status}")
             self.pr_link.configure(text=self.result_url)
-            self.status.set("PR 已创建；审核人请求结果见返回状态 / PR created; reviewer outcome is in the result")
+            self.status.set(
+                "PR 已创建；审核请求未确认，请重新连接 / PR created; review request not confirmed. Reconnect to continue"
+                if lost_session else
+                "PR 已创建；审核人请求结果见返回状态 / PR created; reviewer outcome is in the result")
         elif result.get("existing"):
             pr = result["existing"]
             self.result_url = pr.get("url", "")
@@ -2311,10 +2959,14 @@ class DesktopApp(tk.Tk):
         self._update_controls()
 
     def sign_out(self):
-        self.backend.sign_out()
+        if self.busy and not self._read_only_worker:
+            return
         self._clear_repository_state(keep_path=True)
         self.account.set("Not connected / 未连接")
         self.status.set("已断开；Git 凭据仍由本机 Git helper 管理 / Disconnected; Git helper storage is unchanged")
+        self._queue_repository_intent(lambda: self._run_async(
+            "断开连接 / Disconnecting", self.backend.sign_out, lambda _result: None,
+            update_status=False, read_only=True, refresh_activity=False))
 
     def _invalidate_selection(self):
         self.comparison = None
@@ -2333,13 +2985,36 @@ class DesktopApp(tk.Tk):
         self._update_controls()
 
     def _clear_repository_state(self, *, keep_path=False):
-        self.backend.sign_out()
+        self._connection_generation += 1
+        dialog, self._tag_dialog = self._tag_dialog, None
+        if dialog is not None and dialog.winfo_exists():
+            dialog.destroy()
+        self._pending_repository_intent = None
+        self._pending_ref_refresh = None
+        self._pending_branch_save = False
+        self._saved_branches_pending.clear()
+        self._connected_draft = None
+        self._connection_notice = ""
+        self._initial_fetch_pending = False
+        if self._initial_fetch_after_id:
+            self.after_cancel(self._initial_fetch_after_id)
+            self._initial_fetch_after_id = None
+        self._invalidate_tag_associations()
         if not keep_path:
             self.origin_url.set("")
         self.repo_info = None
         self.remote_fresh = False
         self.tags_fresh = False
         self.tag_load_pending = False
+        self._tag_sync_blocked = False
+        self._tag_preview_failed = False
+        self._tag_cache_state = "missing"
+        self._tag_limited = False
+        self._tag_freshness_notice = ""
+        self._tag_operation_notice = ""
+        self._tag_names = []
+        self._tag_exact_by_sha.clear()
+        self._tag_history.clear()
         self.comparison = None
         self.inspection = None
         self.file_items = []
@@ -2354,6 +3029,8 @@ class DesktopApp(tk.Tk):
         self.workflow_name.set("")
         self._tag_branch_default_active = True
         self.tag_list.delete("all")
+        self.tag_candidates.delete(0, "end")
+        self.tag_candidate_frame.grid_remove()
         self.tag_result.configure(text="")
         self._reset_workflow_view()
         self.reviewers = []
@@ -2373,6 +3050,10 @@ class DesktopApp(tk.Tk):
         self._clear_commit_history("Fetch origin and compare remote branches to view source commits.")
         self.reviewer_results.delete(0, "end")
         self.reviewer_selected.delete(0, "end")
+        self.query.set("")
+        self._render_activity({"records": []})
+        self.title_var.set("")
+        self.body.delete("1.0", "end")
         self.pr_result.configure(text="")
         self.pr_link.configure(text="")
         self.result_url = ""
@@ -2395,7 +3076,7 @@ class DesktopApp(tk.Tk):
 
     def _show_branch_suggestions(self, box):
         matches = box["values"]
-        if not matches or not self.repo_info or self.busy or self.focus_get() is not box:
+        if not matches or not self._branch_choices_editable() or self.focus_get() is not box:
             self._hide_branch_suggestions()
             return
         self.branch_suggestion_box = box
@@ -2435,24 +3116,31 @@ class DesktopApp(tk.Tk):
         return self.base_search.get() != self.base.get() or self.source_search.get() != self.source.get()
 
     def _accept_branch_input(self, box, selected):
-        if not self.repo_info or self.busy:
+        if not self._branch_choices_editable():
             return "break"
         text = box.get().strip()
         matches = box["values"]
         exact = text if text.startswith("origin/") else f"origin/{text}"
+        highlighted = ()
         if self.branch_suggestion_box is box:
             highlighted = self.branch_suggestions.curselection()
             if highlighted:
                 exact = self.branch_suggestions.get(highlighted[0])
-        if exact not in matches:
+        if not text and not highlighted:
+            exact = ""
+        elif exact not in matches:
             if not text or len(matches) != 1:
                 self.status.set("请选择匹配的远程分支 / Select a matching remote branch")
                 return "break"
             exact = matches[0]
         previous = selected.get()
+        field = "base" if selected is self.base else "source"
+        self._saved_branches_pending.pop(field, None)
         selected.set(exact)
+        if not exact:
+            (self.base_search if selected is self.base else self.source_search).set("")
         self._hide_branch_suggestions()
-        if exact != previous:
+        if exact != previous or not exact:
             self._branch_selection_changed()
         return "break"
 
@@ -2521,7 +3209,7 @@ class DesktopApp(tk.Tk):
         return "break"
 
     def _can_start_create(self):
-        return bool(self.repo_info and self.comparison and self.comparison.get("complete")
+        return bool(self.repo_info and self.remote_fresh and self.comparison and self.comparison.get("complete")
                     and isinstance(self.comparison.get("ahead_by"), int)
                     and self.comparison["ahead_by"] > 0 and self.inspection
                     and not self.inspection.get("exists") and self.title_var.get().strip()
@@ -2540,6 +3228,8 @@ class DesktopApp(tk.Tk):
             return "请先确认分支，或按 Esc 取消筛选 / Select a branch or press Esc to cancel filtering."
         if not self.comparison:
             return "请先比较 Base 和 Source / Compare Base and Source first."
+        if not self.remote_fresh:
+            return "请先 Fetch 并重新比较 / Fetch and compare again."
         if not self.comparison.get("complete"):
             return "比较结果不完整，暂不能创建 PR / Comparison is incomplete; PR creation is disabled."
         ahead_by = self.comparison.get("ahead_by")
@@ -2558,15 +3248,17 @@ class DesktopApp(tk.Tk):
 
     def _update_controls(self):
         state = "disabled" if self.busy else "normal"
+        can_switch = not self.busy or self._read_only_worker
         self.browse_button.configure(state=state)
-        self.repo_tree.configure(selectmode="none" if self.busy else "browse")
-        self.connect_button.configure(state="normal" if self.repo_path.get() and not self.busy else "disabled")
+        self.repo_tree.configure(selectmode="browse" if can_switch else "none")
+        self.connect_button.configure(state="normal" if self.repo_path.get() and can_switch else "disabled")
         self.token_button.configure(state="normal" if self.repo_path.get() and not self.busy else "disabled")
-        self.sign_out_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
-        search_state = "normal" if self.repo_info and not self.busy else "disabled"
-        self.base_box.configure(state=search_state)
-        self.source_box.configure(state=search_state)
-        if search_state == "disabled":
+        self.sign_out_button.configure(state="normal" if can_switch and (self.repo_info or
+                                       (self.busy and self.repo_path.get())) else "disabled")
+        branch_state = "normal" if self._branch_choices_editable() else "disabled"
+        self.base_box.configure(state=branch_state)
+        self.source_box.configure(state=branch_state)
+        if branch_state == "disabled":
             self._hide_branch_suggestions()
         branch_input_pending = self._branch_input_pending()
         base = self._selected_remote_branch(self.base)
@@ -2575,19 +3267,21 @@ class DesktopApp(tk.Tk):
             state="normal" if self.repo_info and self.remote_fresh and not self.busy
             and not branch_input_pending and base and source and base != source and base in self.remote_branches
             and source in self.remote_branches else "disabled")
-        self.reviewer_search_button.configure(state=search_state)
+        self.reviewer_search_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
         self.reviewer_add_button.configure(state="normal" if self.reviewers and not self.busy else "disabled")
         self.reviewer_remove_button.configure(state="normal" if self.selected_reviewers and not self.busy else "disabled")
         self.save_button.configure(state="normal" if self.repo_info and not self.busy and not branch_input_pending else "disabled")
         self.fetch_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
-        self.tag_refresh_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
-        tag_search_state = "normal" if self.repo_info and self.tags_fresh and not self.busy else "disabled"
+        self.tag_refresh_button.configure(state="normal" if self.repo_info and (not self.busy or self._association_worker)
+                                          and not self._pending_ref_refresh else "disabled")
+        tag_search_state = "normal" if self.repo_info else "disabled"
         self.tag_branch_search_entry.configure(state=tag_search_state)
         self.tag_search_entry.configure(state=tag_search_state)
         self.tag_related_checkbox.configure(
-            state="normal" if tag_search_state == "normal" and self.tag_search.get().strip() else "disabled")
+            state="normal" if tag_search_state == "normal" and self._tag_snapshot and self._tag_names else "disabled")
         workflow_ready = bool(self.repo_info and not self.busy)
-        self.workflow_refresh_button.configure(state="normal" if workflow_ready else "disabled")
+        self.workflow_refresh_button.configure(state="normal" if self.repo_info and (workflow_ready or self._association_worker)
+                                               and not self._workflow_revalidate_pending else "disabled")
         self.workflow_more_button.configure(
             state="normal" if workflow_ready and self.workflow_loaded and self.workflow_has_more else "disabled")
         self.workflow_name_entry.configure(state="readonly" if workflow_ready else "disabled")
@@ -2597,18 +3291,26 @@ class DesktopApp(tk.Tk):
         _, selected_row = self._workflow_visible_selection()
         self.workflow_open_button.configure(state="normal" if workflow_ready and selected_row else "disabled")
         self.workflow_related_checkbox.configure(
-            state="normal" if workflow_ready and selected_row
-            and (selected_row.get("branches") or {}).get("related_count", 0) else "disabled")
-        can_inspect = bool(self.comparison and self.comparison.get("complete") and not self.busy and not branch_input_pending)
+            state="normal" if self.repo_info and selected_row and selected_row.get("sha")
+            and not self._workflow_stale else "disabled")
+        can_inspect = bool(self.remote_fresh and self.comparison and self.comparison.get("complete")
+                           and not self.busy and not branch_input_pending)
         self.inspect_button.configure(state="normal" if can_inspect else "disabled")
         can_start_create = self._can_start_create()
         self.create_button.configure(state="normal" if can_start_create else "disabled")
         self.create_hint.configure(text=self._create_disabled_reason())
 
-    def _run_async(self, message, operation, callback, *, on_error=None, update_status=True):
+    def _branch_choices_editable(self):
+        return bool(self.repo_info and (not self.busy or self._read_only_worker))
+
+    def _run_async(self, message, operation, callback, *, on_error=None, update_status=True,
+                   read_only=False, association=False, refresh_activity=True):
         if self.busy:
             return
         self.busy = True
+        self._read_only_worker = read_only
+        self._association_worker = association
+        generation = self._connection_generation
         if update_status:
             self.status.set(message)
         self._update_controls()
@@ -2616,12 +3318,12 @@ class DesktopApp(tk.Tk):
         def worker():
             try:
                 result = operation()
-                self.events.put((callback, result, None, on_error))
+                self.events.put((generation, callback, result, None, on_error, refresh_activity))
             except DesktopBackendError as error:
-                self.events.put((callback, None, error, on_error))
+                self.events.put((generation, callback, None, error, on_error, refresh_activity))
             except Exception:
                 error = DesktopBackendError("internal_error", "The operation failed unexpectedly. Check the sanitized activity log.")
-                self.events.put((callback, None, error, on_error))
+                self.events.put((generation, callback, None, error, on_error, refresh_activity))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2629,23 +3331,40 @@ class DesktopApp(tk.Tk):
         self._drain_after_id = None
         try:
             while True:
-                callback, result, error, on_error = self.events.get_nowait()
+                generation, callback, result, error, on_error, refresh_activity = self.events.get_nowait()
                 self.busy = False
+                self._read_only_worker = False
+                self._association_worker = False
+                intent, self._pending_repository_intent = self._pending_repository_intent, None
+                if intent:
+                    intent()
+                    if self._closing:
+                        return
+                    continue
+                if generation != self._connection_generation:
+                    continue
                 if error:
+                    if self._clear_lost_session(error):
+                        continue
                     if on_error:
                         on_error(error)
                     else:
                         self.status.set(error.message)
                 else:
                     callback(result)
-                if not self.busy:
+                if not self.busy and refresh_activity and generation == self._connection_generation:
                     try:
                         self._render_activity(self.backend.activity())
-                    except DesktopBackendError:
-                        pass
+                    except DesktopBackendError as activity_error:
+                        self._clear_lost_session(activity_error)
                 self._update_controls()
         except queue.Empty:
             pass
+        if not self.busy and self._pending_ref_refresh:
+            refresh, self._pending_ref_refresh = self._pending_ref_refresh, None
+            refresh()
+        if not self.busy and self._initial_fetch_pending and not self._initial_fetch_after_id:
+            self._start_initial_fetch()
         if not self.busy and self._pending_commit_sha:
             sha, self._pending_commit_sha = self._pending_commit_sha, None
             self._load_commit_detail(sha)
@@ -2653,20 +3372,41 @@ class DesktopApp(tk.Tk):
             self.load_branch_tags()
         if (not self.busy and self.workflow_load_pending
                 and self.notebook.select() == str(self.workflow_tab)):
-            self.load_workflow_tags(reset=True, update_status=False)
+            explicit = self._workflow_revalidate_pending
+            self.load_workflow_tags(reset=True, update_status=explicit, revalidate_tags=explicit)
         if not self.busy and self._pending_workflow_approval_row is not None:
             row, self._pending_workflow_approval_row = self._pending_workflow_approval_row, None
             _, current = self._workflow_visible_selection()
             if current is row and row.get("approval_state", "not_loaded") == "not_loaded":
                 self._queue_workflow_approvals(row)
+        if not self.busy and self._pending_branch_save and self.remote_fresh:
+            self._save_branch_selection()
+        if not self.busy:
+            self._load_tag_preview()
+        if not self.busy:
+            self._load_next_tag_history()
+        if not self.busy:
+            self._load_workflow_detail()
         try:
             self._drain_after_id = self.after(80, self._drain_events)
         except tk.TclError:
             self._drain_after_id = None
 
+    def _clear_lost_session(self, error):
+        # Invoked only after the connection generation check. Even when a tab
+        # or filter intent is obsolete, session loss applies to its checkout;
+        # errors from a previous checkout must never clear the replacement.
+        if not self.repo_info or error.code not in ("repository_changed", "github_auth_failed", "github_auth_required"):
+            return False
+        self._clear_repository_state(keep_path=True)
+        self.origin_url.set("")
+        self.status.set(f"{error.message} · 请重新连接 / Reconnect to continue")
+        return True
+
     def destroy(self):
         for attribute in ("_drain_after_id", "_restore_after_id",
-                          "_tag_resize_after_id", "_environment_check_after_id"):
+                          "_tag_resize_after_id", "_environment_check_after_id", "_initial_fetch_after_id",
+                          "_tag_history_after_id", "_workflow_detail_after_id"):
             after_id = getattr(self, attribute, None)
             if after_id:
                 try:
@@ -2677,6 +3417,10 @@ class DesktopApp(tk.Tk):
         super().destroy()
 
     def _close(self):
+        if self.busy:
+            self._pending_repository_intent = self._close
+            return
+        self._closing = True
         self.backend.sign_out()
         close = getattr(self.backend, "close", None)
         if callable(close):

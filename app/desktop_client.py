@@ -10,11 +10,10 @@ import sys
 import threading
 from pathlib import Path
 
-from desktop_backend import DesktopBackendError
+from desktop_backend import MAX_REQUEST_CHARS, MAX_RESPONSE_CHARS, DesktopBackendError, encode_response
 
 
 _WSL_PATH_RE = re.compile(r"^//wsl(?:\.localhost|\$)/([^/]+)(/.*)?$", re.I)
-MAX_RESPONSE_CHARS = 2 * 1024 * 1024
 
 
 def _wsl_path(path):
@@ -110,8 +109,11 @@ class DesktopBackendClient:
             if process is None or process.poll() is not None:
                 raise DesktopBackendError("backend_unavailable", "The desktop backend is not running.")
             request = {"action": action, **fields}
+            encoded = encode_response(request)
+            if len(encoded) > MAX_REQUEST_CHARS:
+                raise DesktopBackendError("request_too_large", "The desktop request is too large.")
             try:
-                process.stdin.write(json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n")
+                process.stdin.write(encoded)
                 process.stdin.flush()
                 line = process.stdout.readline(MAX_RESPONSE_CHARS + 1)
             except (OSError, ValueError):
@@ -148,18 +150,27 @@ class DesktopBackendClient:
     def save_repository_credential(self):
         return self.call("save_repository_credential")
 
-    def load_branches(self):
-        return self.call("load_branches")["branches"]
+    def load_branches(self, *, cached=False):
+        result = self.call("load_branches")
+        return result if cached else result["branches"]
 
-    def fetch_remote(self):
-        return self.call("fetch_remote")
+    def fetch_remote(self, *, include_tags=False):
+        return self.call("fetch_remote", include_tags=include_tags)
 
-    def list_branch_tags(self):
-        return self.call("list_branch_tags")
+    def list_branch_tags(self, *, sync=True):
+        return self.call("list_branch_tags", sync=sync)
 
-    def list_workflow_tag_runs(self, *, reset=False, workflow_name=None):
+    def tag_branch_associations(self, *, sha, snapshot=None, run_id=None, attempt=None):
+        if snapshot is not None:
+            if run_id is not None or attempt is not None:
+                raise DesktopBackendError("invalid_request", "Select a Tag snapshot or a loaded Workflow run.")
+            return self.call("tag_branch_associations", snapshot=snapshot, sha=sha)
+        return self.call("tag_branch_associations", run_id=run_id, attempt=attempt, sha=sha)
+
+    def list_workflow_tag_runs(self, *, reset=False, workflow_name=None, revalidate_tags=False):
+        fields = {} if revalidate_tags is False else {"revalidate_tags": revalidate_tags}
         return self.call("list_workflow_tag_runs", reset=reset,
-                         workflow_name=workflow_name)
+                         workflow_name=workflow_name, **fields)
 
     def workflow_run_approvals(self, run_id):
         return self.call("workflow_run_approvals", run_id=run_id)
@@ -167,9 +178,9 @@ class DesktopBackendClient:
     def suggest_tag_name(self, branch):
         return self.call("suggest_tag_name", branch=branch)
 
-    def create_remote_tag(self, branch, tag_name, *, confirmed=False):
+    def create_remote_tag(self, branch, tag_name, *, expected_sha=None, confirmed=False):
         return self.call("create_remote_tag", branch=branch, tag_name=tag_name,
-                         confirmed=confirmed)
+                         expected_sha=expected_sha, confirmed=confirmed)
 
     def activity(self):
         return self.call("activity")
@@ -229,5 +240,9 @@ class DesktopBackendClient:
             except (OSError, subprocess.TimeoutExpired):
                 try:
                     process.kill()
-                except OSError:
+                    process.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
+            finally:
+                if process.stdout:
+                    process.stdout.close()

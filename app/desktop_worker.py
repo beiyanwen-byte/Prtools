@@ -6,10 +6,15 @@ from __future__ import annotations
 import json
 import sys
 
-from desktop_backend import DesktopBackend, DesktopBackendError
+from desktop_backend import (MAX_REQUEST_CHARS, MAX_RESPONSE_CHARS, DesktopBackend,
+                             DesktopBackendError, encode_response)
 
 
-MAX_REQUEST_CHARS = 100_000
+def _bool_field(request, name, default=False):
+    value = request.get(name, default)
+    if type(value) is not bool:
+        raise DesktopBackendError("invalid_request", "The desktop request has an invalid boolean option.")
+    return value
 
 
 def dispatch(backend, request):
@@ -27,14 +32,23 @@ def dispatch(backend, request):
     if action == "save_repository_credential":
         return backend.save_repository_credential()
     if action == "load_branches":
-        return {"branches": backend.load_branches()}
+        return backend.load_branches()
     if action == "fetch_remote":
-        return backend.fetch_remote()
+        return backend.fetch_remote(include_tags=_bool_field(request, "include_tags"))
     if action == "list_branch_tags":
-        return backend.list_branch_tags()
+        return backend.list_branch_tags(sync=_bool_field(request, "sync", True))
+    if action == "tag_branch_associations":
+        scope = set(request) - {"action", "sha"}
+        if scope not in ({"snapshot"}, {"run_id", "attempt"}) or any(request[key] is None for key in scope):
+            raise DesktopBackendError("invalid_request", "Select a Tag snapshot or a loaded Workflow run.")
+        return backend.tag_branch_associations(sha=request.get("sha"), **{key: request[key] for key in scope})
     if action == "list_workflow_tag_runs":
-        return backend.list_workflow_tag_runs(reset=request.get("reset") is True,
-                                              workflow_name=request.get("workflow_name"))
+        reset = _bool_field(request, "reset")
+        revalidate = _bool_field(request, "revalidate_tags")
+        if revalidate and not reset:
+            raise DesktopBackendError("invalid_request", "Tag revalidation requires a Workflow reset.")
+        return backend.list_workflow_tag_runs(reset=reset, workflow_name=request.get("workflow_name"),
+                                              revalidate_tags=revalidate)
     if action == "workflow_run_approvals":
         return backend.workflow_run_approvals(request.get("run_id"))
     if action == "suggest_tag_name":
@@ -42,7 +56,7 @@ def dispatch(backend, request):
     if action == "create_remote_tag":
         return backend.create_remote_tag(
             request.get("branch", ""), request.get("tag_name", ""),
-            confirmed=request.get("confirmed") is True)
+            expected_sha=request.get("expected_sha"), confirmed=request.get("confirmed") is True)
     if action == "activity":
         return backend.activity()
     if action == "compare":
@@ -74,9 +88,13 @@ def dispatch(backend, request):
 
 
 def main():
+    sys.stdin.reconfigure(encoding="utf-8", errors="strict", newline=None)
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace", newline="\n")
     backend = DesktopBackend()
-    for line in sys.stdin:
+    while line := sys.stdin.readline(MAX_REQUEST_CHARS + 1):
         if len(line) > MAX_REQUEST_CHARS:
+            while line and not line.endswith("\n"):
+                line = sys.stdin.readline(MAX_REQUEST_CHARS + 1)
             response = {"ok": False, "error": {
                 "code": "request_too_large", "message": "The desktop request is too large."}}
         else:
@@ -95,7 +113,11 @@ def main():
                 response = {"ok": False, "error": {
                     "code": "internal_error", "message": "The desktop backend operation failed."}}
         try:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
+            encoded = encode_response(response)
+            if len(encoded) > MAX_RESPONSE_CHARS:
+                encoded = encode_response({"ok": False, "error": {
+                    "code": "response_too_large", "message": "The desktop response is too large to display."}})
+            sys.stdout.write(encoded)
             sys.stdout.flush()
         except (BrokenPipeError, OSError):
             backend.sign_out()
