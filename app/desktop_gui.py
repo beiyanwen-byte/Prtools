@@ -19,7 +19,8 @@ except (ImportError, OSError):
     report_tk_startup_error()
     raise SystemExit(1)
 
-from desktop_backend import DesktopBackendError, default_workflow_name, uses_pom_tag_suggestion
+from desktop_backend import (POM_TAG_BRANCHES, PUSH_WORKFLOW, DesktopBackendError,
+                             allows_tag_creation, uses_pom_tag_suggestion)
 from desktop_client import DesktopBackendClient
 from environment_check import run_environment_check
 
@@ -138,6 +139,7 @@ class DesktopApp(tk.Tk):
         self.tag_branch_search = tk.StringVar()
         self.tag_suggestion_branches = set()
         self._tag_branch_default_active = True
+        self._tag_branch_default = "env-d*"
         self.tag_search = tk.StringVar()
         self.tag_show_related = tk.BooleanVar(value=False)
         self.workflow_show_related = tk.BooleanVar(value=False)
@@ -814,25 +816,37 @@ class DesktopApp(tk.Tk):
         if token:
             self.connect(token=token.strip())
 
-    def _apply_tag_rules(self, tag_rules, repository=""):
-        name = repository.rsplit("/", 1)[-1].casefold()
-        default_filter = ("env_d1_2b4" if name in ("example-common-model", "example-common-lib")
-                          else tag_rules.get("branch_filter", "env-d*"))
-        self.tag_branch_search.set(default_filter)
+    def _apply_tag_rules(self, tag_rules):
+        self._tag_branch_default = tag_rules.get("branch_filter", "env-d*")
+        self.tag_branch_search.set(self._tag_branch_default)
         self._tag_branch_default_active = True
         self.tag_suggestion_branches = {rule["branch"] for rule in tag_rules.get("suggestions", [])}
+
+    def _apply_workflow_files(self, files):
+        self.repo_info["workflow_files"] = files
+        self.workflow_name.set(files[0] if len(files) == 1 else "")
+        if self._tag_branch_default_active:
+            branch_filter = self._tag_branch_default
+            if files == [PUSH_WORKFLOW]:
+                branch_filter = next((name for name in POM_TAG_BRANCHES if name in self.remote_branch_shas),
+                                     POM_TAG_BRANCHES[0])
+            self.tag_branch_search.set(branch_filter)
+            self._tag_branch_default_active = True
+
+    def _tag_workflow_files(self):
+        return (self.repo_info or {}).get("workflow_files", [])
 
     def _connected(self, result):
         info, cache, draft, tags, branch_selection, reviewer_selection, tag_rules = result
         branches = cache.get("branches", [])
         self.origin_url.set(info.get("origin_url", ""))
         self.tag_load_pending = False
-        self._apply_tag_rules(tag_rules, info["repository"])
+        self._apply_tag_rules(tag_rules)
         names = [item["name"] for item in branches]
         self.remote_branches = names
         self.remote_branch_shas = {item["name"]: item["sha"] for item in branches}
-        self.repo_info = info
-        self.workflow_name.set(default_workflow_name(info["repository"]))
+        self.repo_info = dict(info)
+        self._apply_workflow_files(cache.get("workflow_files", []))
         self.remote_fresh = False
         self.tags_fresh = False
         self._filter_branch_options()
@@ -962,6 +976,9 @@ class DesktopApp(tk.Tk):
         self._saved_branches_pending.clear()
         self.remote_branches = [item["name"] for item in branches]
         self.remote_branch_shas = {item["name"]: item["sha"] for item in branches}
+        files = fetch.get("workflow_files", [])
+        if files != self._tag_workflow_files():
+            self._apply_workflow_files(files)
         self.remote_fresh = True
         self.tags_fresh = bool(fetch.get("tags_fresh"))
         self._filter_branch_options()
@@ -1265,7 +1282,11 @@ class DesktopApp(tk.Tk):
         self._workflow_revalidate_pending = False
         workflow_name = self.workflow_name.get().strip()
         if not workflow_name:
-            workflow_name = default_workflow_name(self.repo_info["repository"])
+            files = self._tag_workflow_files()
+            if len(files) != 1:
+                self.workflow_result.configure(text="未找到唯一支持的 Workflow；请检查默认分支并 Fetch / No unique supported workflow; check the default branch and Fetch")
+                return
+            workflow_name = files[0]
             self.workflow_name.set(workflow_name)
         self._run_async("读取 Workflow Tag 和部署状态… / Loading workflow tags and deployments…",
                         lambda: self.backend.list_workflow_tag_runs(reset=reset, workflow_name=workflow_name,
@@ -2194,6 +2215,7 @@ class DesktopApp(tk.Tk):
                     related_by_branch.setdefault(name, []).extend(tags)
         exact = []
         related = []
+        workflow_files = self._tag_workflow_files()
         for branch in self.branch_tag_data:
             name = branch.get("name", "")
             if effective_branch_query and not self._matches_branch_filter(name, effective_branch_query):
@@ -2202,8 +2224,8 @@ class DesktopApp(tk.Tk):
             tip_tags = [tag for tag in self._tag_exact_by_sha.get(branch_sha, ())
                         if tag_query in tag["name"].casefold()]
             tags = sorted(tip_tags + related_by_branch.get(name, []), key=self._tag_time_key)
-            pom_branch = bool(self.repo_info and uses_pom_tag_suggestion(self.repo_info.get("repository"), name))
-            if not tags and (tag_query or ((not branch_query or self._tag_branch_default_active) and not pom_branch)):
+            special_branch = (name == "env-d1" or name in POM_TAG_BRANCHES) and allows_tag_creation(workflow_files, name)
+            if not tags and (tag_query or ((not branch_query or self._tag_branch_default_active) and not special_branch)):
                 continue
             shown_tags = tags[:5]
             if tag_query and tip_tags and not any(tag in shown_tags for tag in tip_tags):
@@ -2225,8 +2247,10 @@ class DesktopApp(tk.Tk):
                 8, y + 8, anchor="nw", text=branch_label, width=branch_width - 12)
             tag_item = self.tag_list.create_text(
                 branch_width + 8, y + 8, anchor="nw", text=tag_names, width=tags_width)
-            self.tag_list.create_text(action_x, y + 8, anchor="nw", text="创建 Tag / Create tag",
-                                      fill="#0969da", width=action_width - 8)
+            tag_action = allows_tag_creation(workflow_files, name)
+            if tag_action:
+                self.tag_list.create_text(action_x, y + 8, anchor="nw", text="创建 Tag / Create tag",
+                                          fill="#0969da", width=action_width - 8)
             branch_box = self.tag_list.bbox(branch_item)
             tag_box = self.tag_list.bbox(tag_item)
             row_bottom = max(y + 34, (branch_box[3] if branch_box else y) + 8,
@@ -2234,7 +2258,7 @@ class DesktopApp(tk.Tk):
             self.tag_list.create_line(0, row_bottom, width, row_bottom, fill="#e5e9ef")
             self.tag_rows[str(rendered)] = {"branch": branch, "tags": tag_names,
                                             "relation": relation, "tag_item": tag_item, "top": y,
-                                            "bottom": row_bottom, "action_x": action_x}
+                                            "bottom": row_bottom, "action_x": action_x, "tag_action": tag_action}
             rendered += 1
             y = row_bottom + 1
         self.tag_list.configure(scrollregion=(0, 0, width, max(y, 1)))
@@ -2275,7 +2299,10 @@ class DesktopApp(tk.Tk):
                   + (f" · 已知其他可达 / Known other reachable: {len(related)}"
                      if related or not (missing or incomplete or self._tag_preview_checking or self._tag_preview_failed) else "")
                   if tag_query else f"显示分支 / Branches shown: {rendered} · 每行最多 / Up to 5 Tags per row")
-        self.tag_result.configure(text=" · ".join(filter(None, (self._tag_operation_notice, freshness, cache_notice, coverage, counts,
+        workflow_notice = ""
+        if self.repo_info and len(workflow_files) != 1:
+            workflow_notice = ("未找到唯一支持的 Workflow；已隐藏创建入口 / No unique supported workflow; Tag creation hidden")
+        self.tag_result.configure(text=" · ".join(filter(None, (self._tag_operation_notice, freshness, cache_notice, coverage, counts, workflow_notice,
             "关联不代表创建来源 / Associations do not prove tag origin"))))
 
     def _tag_list_click(self, event):
@@ -2285,7 +2312,7 @@ class DesktopApp(tk.Tk):
         x = self.tag_list.canvasx(event.x)
         y = self.tag_list.canvasy(event.y)
         for row in self.tag_rows.values():
-            if row["top"] <= y < row["bottom"] and x >= row["action_x"]:
+            if row["tag_action"] and row["top"] <= y < row["bottom"] and x >= row["action_x"]:
                 self.confirm_create_tag(row["branch"])
                 return "break"
 
@@ -2295,6 +2322,10 @@ class DesktopApp(tk.Tk):
         if (self.busy or self._tag_preview_checking or self._tag_preview_failed or not self.repo_info
                 or not self.remote_fresh or not self.tags_fresh or not branch or not target_sha):
             self.tag_result.configure(text="请先 Fetch 并选择有效远程分支 / Fetch and select a valid remote branch first")
+            return
+        workflow_files = self._tag_workflow_files()
+        if not allows_tag_creation(workflow_files, branch):
+            self.tag_result.configure(text="该分支没有唯一支持的 Workflow / No unique supported workflow for this branch")
             return
         tag_name = tk.StringVar()
         dialog = tk.Toplevel(self)
@@ -2320,7 +2351,7 @@ class DesktopApp(tk.Tk):
         create_button = ttk.Button(bar, text="确认创建远端 Tag / Create remote tag",
                                    state="disabled", style="Accent.TButton")
         create_button.pack(side="right", padx=4)
-        pom_suggestion = uses_pom_tag_suggestion(self.repo_info["repository"], branch)
+        pom_suggestion = uses_pom_tag_suggestion(workflow_files, branch)
         refresh_suggestion = branch == "env-d1"
         pending = {"suggestion": pom_suggestion or refresh_suggestion or branch in self.tag_suggestion_branches}
         generation = self._connection_generation

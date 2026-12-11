@@ -100,15 +100,21 @@ def _ref_error():
     return DesktopBackendError("git_refs_unavailable", "Git could not safely read or update the tracking references.")
 
 
-def default_workflow_name(repository):
-    """Choose the workflow file for the connected GitHub repository."""
-    name = repository.rsplit("/", 1)[-1].casefold() if isinstance(repository, str) else ""
-    return "build-and-push.yaml" if name in ("example-common-model", "example-common-lib") else "build-and-deploy.yaml"
+DEPLOY_WORKFLOW = "build-and-deploy.yaml"
+PUSH_WORKFLOW = "build-and-push.yaml"
+POM_TAG_BRANCHES = ("env_d1_2b4", "env-d1-2b4")
 
 
-def uses_pom_tag_suggestion(repository, branch):
-    name = repository.rsplit("/", 1)[-1].casefold() if isinstance(repository, str) else ""
-    return name in ("example-common-model", "example-common-lib") and branch == "env_d1_2b4"
+def uses_pom_tag_suggestion(workflow_files, branch):
+    return workflow_files == [PUSH_WORKFLOW] and branch in POM_TAG_BRANCHES
+
+
+def allows_tag_creation(workflow_files, branch):
+    if workflow_files not in ([DEPLOY_WORKFLOW], [PUSH_WORKFLOW]):
+        return False
+    if branch in POM_TAG_BRANCHES:
+        return uses_pom_tag_suggestion(workflow_files, branch)
+    return branch != "env-d1" or workflow_files == [DEPLOY_WORKFLOW]
 
 
 def _repository_from_remote(remote):
@@ -561,6 +567,34 @@ class DesktopBackend:
             return False
         return self._observe(require="branches")[0] == self._verified_heads and self.fetched
 
+    def _workflow_files(self, heads):
+        default = (self.repository_info or {}).get("default_branch")
+        sha = heads.get(default)
+        if not isinstance(sha, str) or not _SHA.fullmatch(sha):
+            return []
+        prefix = ".github/workflows/"
+        paths = {prefix + name for name in (DEPLOY_WORKFLOW, PUSH_WORKFLOW)}
+        try:
+            if not self._local_object_reads_safe():
+                return []
+            result = self._local_run("ls-tree", "-r", sha, "--", *sorted(paths))
+        except DesktopBackendError:
+            return []
+        if result.returncode or result.stderr:
+            return []
+        files = []
+        for line in result.stdout.splitlines():
+            mode, separator, path = line.partition("\t")
+            if separator and path in paths and mode.startswith(("100644 blob ", "100755 blob ")):
+                files.append(path[len(prefix):])
+        return sorted(files)
+
+    def _require_tag_workflow(self, branch):
+        files = self._workflow_files({row["name"]: row["sha"] for row in self.branches})
+        if not allows_tag_creation(files, branch):
+            raise DesktopBackendError("tag_workflow_unavailable", "No unambiguous supported Tag workflow for this branch.")
+        return files
+
     def load_branches(self):
         self._check_checkout()
         if self._freeze_branches:
@@ -574,7 +608,8 @@ class DesktopBackend:
         rows = self._branch_rows(self._direct(heads, _HEADS))
         prefix = _bounded_prefix(rows, MAX_RESPONSE_CHARS - 1024)
         state = "partial" if len(rows) != len(prefix) else ("readable" if rows or self.fetched else "missing")
-        self._branch_display = {"branches": prefix, "cache_state": state}
+        files = self._workflow_files(self._direct(heads, _HEADS))
+        self._branch_display = {"branches": prefix, "cache_state": state, "workflow_files": files}
         return self._branch_display
 
     def _object_types(self, expressions):
@@ -939,7 +974,9 @@ class DesktopBackend:
         updated = {name for name in new.keys() & old.keys() if new[name] != old[name]}
         self.branches = self._branch_rows(new)
         prefix = _bounded_prefix(self.branches, MAX_RESPONSE_CHARS - 1024)
-        self._branch_display = {"branches": prefix, "cache_state": "readable" if len(prefix) == len(new) else "partial"}
+        files = self._workflow_files(new)
+        self._branch_display = {"branches": prefix, "cache_state": "readable" if len(prefix) == len(new) else "partial",
+                                "workflow_files": files}
         self._verified_heads = after[0]
         self.fetched = True
         self._freeze_branches = False
@@ -951,7 +988,7 @@ class DesktopBackend:
                            for name in sorted(names, key=str.casefold)[:100])
         self._record("fetch", "ok", "\n".join(details))
         result = {"branches": prefix, "count": len(new), "added": len(added),
-                  "updated": len(updated), "tags_fresh": self.tags_fresh}
+                  "updated": len(updated), "tags_fresh": self.tags_fresh, "workflow_files": files}
         if include_tags:
             result["tags_count"] = len(targets)
         return result
@@ -1312,7 +1349,8 @@ class DesktopBackend:
         if isinstance(workflow_name, str) and workflow_name.strip():
             requested = workflow_name.strip()[:100]
         else:
-            requested = default_workflow_name(self.repository)
+            files = self._workflow_files({row["name"]: row["sha"] for row in self.branches})
+            requested = files[0] if len(files) == 1 else DEPLOY_WORKFLOW
         workflow_name = requested
         if reset or self.workflow_state is None:
             if revalidate_tags or self._tag_truth is None:
@@ -1461,7 +1499,8 @@ class DesktopBackend:
     def suggest_tag_name(self, branch):
         if not self._branch_fresh() or branch not in {item["name"] for item in self.branches}:
             raise DesktopBackendError("branch_unverified", "Fetch origin and select a remote branch first.")
-        if uses_pom_tag_suggestion(self.repository, branch):
+        files = self._require_tag_workflow(branch)
+        if uses_pom_tag_suggestion(files, branch):
             branch_info = next(item for item in self.branches if item["name"] == branch)
             return self._pom_tag_suggestion(branch_info.get("sha"))
         rules = self.load_settings().get("tag_rules", {})
@@ -1515,6 +1554,7 @@ class DesktopBackend:
                 raise DesktopBackendError("branch_unverified", "Fetch origin and select a remote branch first.")
             if not self.tags_fresh:
                 raise DesktopBackendError("tag_sync_failed", "Refresh Tags before creating a remote tag.")
+            self._require_tag_workflow(branch)
             if not github_api._branch_valid(tag_name):
                 raise DesktopBackendError("invalid_tag", "Enter a valid tag name.")
             branch_info = next(item for item in self.branches if item["name"] == branch)
