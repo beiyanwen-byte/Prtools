@@ -164,6 +164,15 @@ def _repository_from_remote(remote):
     return repository, f"https://github.com/{owner}/{name}.git"
 
 
+_IS_WINDOWS = os.name == "nt"
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def _hidden_console():
+    """Run Git without flashing a console window under the windowless GUI."""
+    return {"creationflags": _CREATE_NO_WINDOW} if _IS_WINDOWS else {}
+
+
 def _git_run(repo, *args, timeout=10, input_text=None, extra_env=None):
     env = os.environ.copy()
     for key in _GIT_ENV_TO_REMOVE:
@@ -177,7 +186,7 @@ def _git_run(repo, *args, timeout=10, input_text=None, extra_env=None):
             ["git", "-C", str(repo), *args],
             input=input_text,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, check=False, env=env,
+            timeout=timeout, check=False, env=env, **_hidden_console(),
         )
     except (OSError, subprocess.TimeoutExpired):
         raise DesktopBackendError("git_unavailable", "Git could not read the selected repository.") from None
@@ -209,6 +218,7 @@ def _credential_for_https_url(url, *, timeout=15):
             ["git", "credential", "fill"], input=request,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, cwd=tempfile.gettempdir(), env=env, check=False,
+            **_hidden_console(),
         )
     except subprocess.TimeoutExpired:
         raise DesktopBackendError("credential_helper_timeout", "Git credential lookup timed out; configure a noninteractive Git credential helper.") from None

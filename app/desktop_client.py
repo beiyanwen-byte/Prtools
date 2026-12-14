@@ -57,13 +57,26 @@ def _wsl_path(path):
     return (match.group(1), match.group(2) or "/") if match else None
 
 
+_IS_WINDOWS = os.name == "nt"
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def _hidden_console():
+    """Stop console children (wsl.exe, python.exe, git) from opening a window.
+
+    The Windows GUI runs under pyw/pythonw without a console, so every console
+    child would otherwise allocate a new visible console window.
+    """
+    return {"creationflags": _CREATE_NO_WINDOW} if _IS_WINDOWS else {}
+
+
 def _windows_path_in_wsl(path, distro):
     """Resolve an installed Windows file through the selected WSL distribution."""
     try:
         result = subprocess.run(
             ["wsl.exe", "-d", distro, "--exec", "wslpath", "-u", str(path)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=15, check=False,
+            timeout=15, check=False, **_hidden_console(),
         )
     except (OSError, subprocess.TimeoutExpired):
         raise DesktopBackendError("wsl_backend_unavailable", "Could not locate the application in the selected WSL distribution.") from None
@@ -120,7 +133,7 @@ class DesktopBackendClient:
             self._process = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                bufsize=1,
+                bufsize=1, **_hidden_console(),
             )
         except OSError:
             self._process = None
