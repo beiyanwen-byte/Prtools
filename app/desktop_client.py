@@ -8,12 +8,48 @@ import re
 import subprocess
 import sys
 import threading
+import time
+from datetime import datetime
 from pathlib import Path
 
 from desktop_backend import MAX_REQUEST_CHARS, MAX_RESPONSE_CHARS, DesktopBackendError, encode_response
 
 
 _WSL_PATH_RE = re.compile(r"^//wsl(?:\.localhost|\$)/([^/]+)(/.*)?$", re.I)
+_LOG_MAX_BYTES = 256 * 1024
+
+
+def _log_directory():
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Logs")
+    else:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return Path(base) / "GitHubPRDesk"
+
+
+def _log_event(action, outcome, duration_ms=None):
+    """Append one diagnostic line: action, result and duration only.
+
+    Paths, repository names, credentials and raw backend messages are never
+    written, so the file can be shared when reporting a problem.
+    """
+    try:
+        directory = _log_directory()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "desktop.log"
+        if path.exists() and path.stat().st_size > _LOG_MAX_BYTES:
+            os.replace(path, directory / "desktop.log.1")
+        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        line = f"{stamp}\t{action}\t{outcome}"
+        if duration_ms is not None:
+            line += f"\t{duration_ms}ms"
+        with path.open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write(line + "\n")
+    except OSError:
+        # Diagnostics must never break or delay the desktop operation.
+        pass
 
 
 def _wsl_path(path):
@@ -91,51 +127,64 @@ class DesktopBackendClient:
             raise DesktopBackendError("backend_unavailable", "The desktop backend could not be started.") from None
         self._mode = mode
         self._wsl_repo_path = worker_repo_path
+        _log_event("worker", f"start:{mode[0]}")
 
     def call(self, action, **fields):
         with self._lock:
-            if action in ("describe_repository", "connect_repository", "connect_saved_repository", "remember_local_repository_path"):
-                path = fields.get("path", "")
-                self._start(path)
-                if self._mode and self._mode[0] == "wsl" and action != "remember_local_repository_path":
-                    fields["path"] = self._wsl_repo_path
-            else:
-                # The worker is session state: do not infer a new execution
-                # environment from the normalized Linux path stored after a
-                # Windows-to-WSL launch.
-                if self._process is None or self._process.poll() is not None:
-                    self._start()
-            process = self._process
-            if process is None or process.poll() is not None:
-                raise DesktopBackendError("backend_unavailable", "The desktop backend is not running.")
-            request = {"action": action, **fields}
-            encoded = encode_response(request)
-            if len(encoded) > MAX_REQUEST_CHARS:
-                raise DesktopBackendError("request_too_large", "The desktop request is too large.")
+            started = time.monotonic()
+            outcome = "ok"
             try:
-                process.stdin.write(encoded)
-                process.stdin.flush()
-                line = process.stdout.readline(MAX_RESPONSE_CHARS + 1)
-            except (OSError, ValueError):
-                self.close()
-                raise DesktopBackendError("backend_unavailable", "The desktop backend stopped unexpectedly.") from None
-            if not line or len(line) > MAX_RESPONSE_CHARS:
-                self.close()
-                raise DesktopBackendError("backend_unavailable", "The desktop backend returned no usable response.")
-            try:
-                response = json.loads(line)
-            except (ValueError, RecursionError):
-                self.close()
-                raise DesktopBackendError("backend_unavailable", "The desktop backend returned an invalid response.") from None
-            if not isinstance(response, dict) or response.get("ok") is not True:
-                error = response.get("error") if isinstance(response, dict) else None
-                if not isinstance(error, dict):
-                    raise DesktopBackendError("backend_unavailable", "The desktop backend operation failed.")
-                raise DesktopBackendError(
-                    error.get("code", "unknown_error"),
-                    error.get("message", "The desktop backend operation failed."),
-                )
-            return response.get("data")
+                if action in ("describe_repository", "connect_repository", "connect_saved_repository", "remember_local_repository_path"):
+                    path = fields.get("path", "")
+                    self._start(path)
+                    if self._mode and self._mode[0] == "wsl" and action != "remember_local_repository_path":
+                        fields["path"] = self._wsl_repo_path
+                else:
+                    # The worker is session state: do not infer a new execution
+                    # environment from the normalized Linux path stored after a
+                    # Windows-to-WSL launch.
+                    if self._process is None or self._process.poll() is not None:
+                        self._start()
+                process = self._process
+                if process is None or process.poll() is not None:
+                    raise DesktopBackendError("backend_unavailable", "The desktop backend is not running.")
+                request = {"action": action, **fields}
+                encoded = encode_response(request)
+                if len(encoded) > MAX_REQUEST_CHARS:
+                    raise DesktopBackendError("request_too_large", "The desktop request is too large.")
+                try:
+                    process.stdin.write(encoded)
+                    process.stdin.flush()
+                    line = process.stdout.readline(MAX_RESPONSE_CHARS + 1)
+                except (OSError, ValueError):
+                    self.close()
+                    raise DesktopBackendError("backend_unavailable", "The desktop backend stopped unexpectedly.") from None
+                if not line or len(line) > MAX_RESPONSE_CHARS:
+                    self.close()
+                    raise DesktopBackendError("backend_unavailable", "The desktop backend returned no usable response.")
+                try:
+                    response = json.loads(line)
+                except (ValueError, RecursionError):
+                    self.close()
+                    raise DesktopBackendError("backend_unavailable", "The desktop backend returned an invalid response.") from None
+                if not isinstance(response, dict) or response.get("ok") is not True:
+                    error = response.get("error") if isinstance(response, dict) else None
+                    if not isinstance(error, dict):
+                        raise DesktopBackendError("backend_unavailable", "The desktop backend operation failed.")
+                    raise DesktopBackendError(
+                        error.get("code", "unknown_error"),
+                        error.get("message", "The desktop backend operation failed."),
+                    )
+                return response.get("data")
+
+            except DesktopBackendError as error:
+                outcome = error.code
+                raise
+            except Exception:
+                outcome = "internal_error"
+                raise
+            finally:
+                _log_event(action, outcome, int((time.monotonic() - started) * 1000))
 
     def describe_repository(self, path):
         return self.call("describe_repository", path=path)
@@ -239,6 +288,7 @@ class DesktopBackendClient:
         self._mode = None
         self._wsl_repo_path = None
         if process is not None:
+            _log_event("worker", "stop")
             try:
                 if process.stdin:
                     process.stdin.close()
