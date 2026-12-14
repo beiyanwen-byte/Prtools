@@ -102,7 +102,7 @@ def _ref_error():
 
 DEPLOY_WORKFLOW = "build-and-deploy.yaml"
 PUSH_WORKFLOW = "build-and-push.yaml"
-POM_TAG_BRANCHES = ("env_d1_2b4", "env-d1-2b4")
+POM_TAG_BRANCHES = ("env-d2-2b4", "env_d1_2b4", "env-d1-2b4")
 
 
 FILE_GROUP_BASE_ONLY = "base_only"
