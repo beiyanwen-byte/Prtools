@@ -240,6 +240,10 @@ class DesktopBackend:
         self.current_branch = ""
         self.token = None
         self.manual_token = False
+        # Credential verified in this background session. It stays in memory so
+        # switching repositories does not discard it; only sign_out clears it.
+        self._session_token = None
+        self._session_manual = False
         self.login = None
         self.repository_info = None
         self.branches = []
@@ -290,7 +294,7 @@ class DesktopBackend:
     def activity(self):
         return {"records": [dict(record) for record in self.activity_records]}
 
-    def sign_out(self):
+    def _clear_repository(self):
         self.repository_path = None
         self.repository = None
         self.credential_url = None
@@ -312,6 +316,20 @@ class DesktopBackend:
         # Activity is sanitized, session-only data and stays visible when the
         # user reconnects or selects another repository in the same worker.
 
+    def release_repository(self):
+        """Drop the current repository but keep this session's verified credential.
+
+        Switching repositories in one running application must not demand the
+        same account again; the retained token is re-verified against the new
+        repository before any result is shown.
+        """
+        self._clear_repository()
+
+    def sign_out(self):
+        self._clear_repository()
+        self._session_token = None
+        self._session_manual = False
+
     def describe_repository(self, path):
         try:
             selected = Path(path).expanduser().resolve(strict=True)
@@ -325,8 +343,26 @@ class DesktopBackend:
         return {"repository": repository, "root": str(root),
                 "origin_url": github_api.redact_text(unquote(remote))}
 
+    def _verify_repository_credential(self, token, repository):
+        login = github_api.verify_identity(token)
+        metadata, _ = github_api._request(token, "GET", f"/repos/{repository}")
+        return login, metadata
+
+    def _connect_credential_error(self, error, source):
+        if error.code == "github_auth_failed":
+            if source == "manual":
+                message = "GitHub rejected this PAT. Check whether it is valid, expired or revoked."
+            else:
+                message = "GitHub rejected the Git credential. Refresh it with your Git credential helper, then reconnect."
+        elif error.code in ("github_access_denied", "github_sso_required"):
+            message = ("This credential cannot access the selected repository through the GitHub API. "
+                       "Check this repository in the PAT's selection or organization approval.")
+        else:
+            message = str(error)
+        return DesktopBackendError(error.code, message)
+
     def connect_repository(self, path, *, token=None, expected_repository=None):
-        self.sign_out()
+        self.release_repository()
         description = self.describe_repository(path)
         root = Path(description["root"])
         repository = description["repository"]
@@ -343,24 +379,40 @@ class DesktopBackend:
         supplied = token is not None
         if supplied and (not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,8192}", token)):
             raise DesktopBackendError("credential_invalid", "Enter a valid GitHub token.")
-        if not supplied:
-            token = _credential_for_https_url(credential_url)
-        try:
-            login = github_api.verify_identity(token)
-            metadata, _ = github_api._request(
-                token, "GET", f"/repos/{repository.split('/')[0]}/{repository.split('/')[1]}")
-        except github_api.APIError as error:
-            if error.code == "github_auth_failed":
-                if supplied:
-                    message = "GitHub rejected this PAT. Check whether it is valid, expired or revoked."
+        source = "manual" if supplied else None
+        reused_error = None
+        if token is not None:
+            try:
+                login, metadata = self._verify_repository_credential(token, repository)
+            except github_api.APIError as error:
+                self.release_repository()
+                raise self._connect_credential_error(error, "manual") from None
+        elif self._session_token is not None:
+            try:
+                login, metadata = self._verify_repository_credential(self._session_token, repository)
+            except github_api.APIError as error:
+                if error.code == "github_auth_failed":
+                    # A rejected credential must not be retried in this session.
+                    self._session_token = None
+                    self._session_manual = False
                 else:
-                    message = "GitHub rejected the Git credential. Refresh it with your Git credential helper, then reconnect."
-            elif error.code in ("github_access_denied", "github_sso_required"):
-                message = "This Git credential cannot access the selected repository through the GitHub API. Check repository permissions or organization approval."
+                    reused_error = error
             else:
-                message = str(error)
-            self.sign_out()
-            raise DesktopBackendError(error.code, message) from None
+                token, source = self._session_token, "session"
+        if token is None:
+            try:
+                candidate = _credential_for_https_url(credential_url)
+            except DesktopBackendError:
+                if reused_error is not None:
+                    self.release_repository()
+                    raise self._connect_credential_error(reused_error, "session") from None
+                raise
+            try:
+                login, metadata = self._verify_repository_credential(candidate, repository)
+            except github_api.APIError as error:
+                self.release_repository()
+                raise self._connect_credential_error(error, "helper") from None
+            token, source = candidate, "helper"
 
         if checkout != self._checkout_identity(root):
             raise DesktopBackendError("repository_changed", "Repository checkout or origin changed; reconnect.")
@@ -370,7 +422,11 @@ class DesktopBackend:
         self.credential_url = credential_url
         self.current_branch = current_branch
         self.token = token
-        self.manual_token = supplied
+        # A reused session credential keeps the manual/helper origin of the
+        # credential so the save action only appears for user-supplied PATs.
+        self.manual_token = source == "manual" or (source == "session" and self._session_manual)
+        self._session_token = token
+        self._session_manual = self.manual_token
         self.login = login
         self.repository_info = {
             "repository": repository,
@@ -388,15 +444,15 @@ class DesktopBackend:
                 candidate = self._checkout_identity(description["root"])
                 if candidate != self._checkout:
                     same_root = candidate[0] == self._checkout[0]
-                    self.sign_out()
+                    self.release_repository()
                     if same_root:
                         raise DesktopBackendError("repository_changed", "Repository checkout or origin changed; reconnect.")
         except DesktopBackendError:
-            self.sign_out()
+            self.release_repository()
             raise
         identity = description["repository"]
         if expected_repository is not None and identity.casefold() != expected_repository.casefold():
-            self.sign_out()
+            self.release_repository()
             raise DesktopBackendError("repository_changed", "Repository origin changed; reconnect before using the saved token.")
         try:
             token = repository_credentials.read(identity)

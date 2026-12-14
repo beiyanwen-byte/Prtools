@@ -81,6 +81,9 @@ def dispatch(backend, request):
             request.get("title"), request.get("body"), request.get("reviewers", []),
             confirmed=request.get("confirmed") is True,
         )
+    if action == "release_repository":
+        backend.release_repository()
+        return {"released": True}
     if action == "sign_out":
         backend.sign_out()
         return {"signed_out": True}

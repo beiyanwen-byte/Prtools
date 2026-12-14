@@ -639,7 +639,7 @@ class DesktopApp(tk.Tk):
         self.repo_tree.delete(*self.repo_tree.get_children())
 
         def work():
-            self.backend.sign_out()
+            self.backend.release_repository()
             repositories = self._find_workspace_repositories(path)
             if remember:
                 self.backend.remember_local_repository_path(path)
@@ -661,7 +661,7 @@ class DesktopApp(tk.Tk):
             return
         if not path:
             if self.repo_path.get():
-                self.sign_out()
+                self.sign_out(keep_credential=True)
                 self.repo_path.set("")
             self.status.set("请选择一个 Git 仓库 / Select a Git repository")
             return
@@ -718,7 +718,7 @@ class DesktopApp(tk.Tk):
         def work():
             nonlocal origin_url
             try:
-                self.backend.sign_out()
+                self.backend.release_repository()
                 description = self.backend.describe_repository(path)
                 origin_url = description.get("origin_url", "")
                 if token is not None:
@@ -773,7 +773,7 @@ class DesktopApp(tk.Tk):
                         settings.get("branch_selection"), settings.get("reviewer_selection"),
                         settings.get("tag_rules", {}))
             except Exception:
-                self.backend.sign_out()
+                self.backend.release_repository()
                 raise
 
         def failed(error):
@@ -2989,14 +2989,19 @@ class DesktopApp(tk.Tk):
             self.status.set("没有创建重复 PR / No duplicate PR was created")
         self._update_controls()
 
-    def sign_out(self):
+    def sign_out(self, *, keep_credential=False):
         if self.busy and not self._read_only_worker:
             return
         self._clear_repository_state(keep_path=True)
         self.account.set("Not connected / 未连接")
-        self.status.set("已断开；Git 凭据仍由本机 Git helper 管理 / Disconnected; Git helper storage is unchanged")
+        if keep_credential:
+            self.status.set("已切换仓库；本会话已验证的凭据继续复用 / Repository changed; the verified session credential is reused")
+            action = self.backend.release_repository
+        else:
+            self.status.set("已断开；Git 凭据仍由本机 Git helper 管理 / Disconnected; Git helper storage is unchanged")
+            action = self.backend.sign_out
         self._queue_repository_intent(lambda: self._run_async(
-            "断开连接 / Disconnecting", self.backend.sign_out, lambda _result: None,
+            "断开连接 / Disconnecting", action, lambda _result: None,
             update_status=False, read_only=True, refresh_activity=False))
 
     def _invalidate_selection(self):

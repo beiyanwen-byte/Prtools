@@ -220,6 +220,13 @@ class DesktopBackendClient:
         return self.call("create", base=base, source=source, title=title, body=body,
                          reviewers=reviewers, confirmed=confirmed)
 
+    def release_repository(self):
+        if self._process is not None and self._process.poll() is None:
+            try:
+                self.call("release_repository")
+            except DesktopBackendError:
+                pass
+
     def sign_out(self):
         if self._process is not None and self._process.poll() is None:
             try:
