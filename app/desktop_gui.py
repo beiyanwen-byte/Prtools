@@ -19,8 +19,9 @@ except (ImportError, OSError):
     report_tk_startup_error()
     raise SystemExit(1)
 
-from desktop_backend import (DEPLOY_WORKFLOW, POM_TAG_BRANCHES, PUSH_WORKFLOW, DesktopBackendError,
-                             allows_tag_creation, uses_pom_tag_suggestion)
+from desktop_backend import (DEPLOY_WORKFLOW, FILE_GROUP_BASE_ONLY, FILE_GROUP_BOTH, FILE_GROUP_ORDER,
+                             FILE_GROUP_SOURCE_ONLY, POM_TAG_BRANCHES, PUSH_WORKFLOW, DesktopBackendError,
+                             allows_tag_creation, classify_compared_file, uses_pom_tag_suggestion)
 from desktop_client import DesktopBackendClient
 from environment_check import run_environment_check
 
@@ -107,6 +108,7 @@ class DesktopApp(tk.Tk):
         self.file_items = []
         self.file_tree_files = {}
         self.source_commit_items = []
+        self.commit_rows = {}
         self._commit_detail_cache = {}
         self._pending_commit_sha = None
         self.remote_branches = []
@@ -2545,20 +2547,44 @@ class DesktopApp(tk.Tk):
         self.file_items = list(result.get("files", []))
         self._render_file_tree()
         self._set_patch("Select a changed file to view its remote patch.")
+        grouped = {group: 0 for group in FILE_GROUP_ORDER}
+        for item in self.file_items:
+            grouped[classify_compared_file(item.get("status"))] += 1
         self.summary.set(
             f"{result.get('status', 'unknown')} · +{result.get('ahead_by', '?')} / "
             f"-{result.get('behind_by', '?')} commits · {len(self.file_items)} files · "
-            f"complete={result.get('complete')}\n{result.get('base_sha', '')[:7]}...{result.get('source_sha', '')[:7]}")
+            f"complete={result.get('complete')}\n"
+            f"仅 Base {grouped[FILE_GROUP_BASE_ONLY]} · 仅 Source {grouped[FILE_GROUP_SOURCE_ONLY]} · "
+            f"双方修改 {grouped[FILE_GROUP_BOTH]} · "
+            f"{result.get('base_sha', '')[:7]}...{result.get('source_sha', '')[:7]}")
         self.source_commit_items = list(result.get("source_commits", []))
         self._commit_detail_cache.clear()
         self._pending_commit_sha = None
+        self.commit_rows = {}
         self.commit_list.delete(*self.commit_list.get_children())
-        for index, item in enumerate(self.source_commit_items):
-            self.commit_list.insert("", "end", iid=str(index), text=item.get("sha", "")[:8],
-                                    values=(item.get("authored_at", ""), item.get("author", ""),
-                                            item.get("subject", "")))
+        commit_groups = (
+            ("base_only", "仅 Base 有 / only in Base", result.get("base_only_commits", []),
+             result.get("base_only_commits_truncated")),
+            ("source_only", "仅 Source 有 / only in Source", result.get("source_only_commits", []),
+             result.get("source_only_commits_truncated")),
+            ("history", "Source 历史 / Source history", self.source_commit_items,
+             result.get("source_commits_truncated")),
+        )
+        for key, title, items, group_truncated in commit_groups:
+            group_iid = f"commits:{key}"
+            self.commit_list.insert("", "end", iid=group_iid, text=f"{title} ({len(items)})")
+            for index, item in enumerate(items):
+                iid = f"{group_iid}:{index}"
+                self.commit_rows[iid] = item.get("sha", "")
+                self.commit_list.insert(group_iid, "end", iid=iid, text=item.get("sha", "")[:8],
+                                        values=(item.get("authored_at", ""), item.get("author", ""),
+                                                item.get("subject", "")))
+        base_only = len(result.get("base_only_commits", []))
+        source_only = len(result.get("source_only_commits", []))
         truncated = "（最多 100 条） / (maximum 100)" if result.get("source_commits_truncated") else ""
-        self.commit_summary.set(f"{len(self.source_commit_items)} 条来源分支提交 {truncated}")
+        self.commit_summary.set(
+            f"仅 Base 有 {base_only} 条 · 仅 Source 有 {source_only} 条 · "
+            f"Source 历史 {len(self.source_commit_items)} 条 {truncated}")
         self._set_text(self.commit_view, "选择提交查看完整说明 / Select a commit to view its message")
         self.pr_result.configure(text="")
         self.pr_link.configure(text="")
@@ -2574,6 +2600,7 @@ class DesktopApp(tk.Tk):
 
     def _clear_commit_history(self, summary):
         self.source_commit_items = []
+        self.commit_rows = {}
         self._commit_detail_cache.clear()
         self._pending_commit_sha = None
         self.commit_list.delete(*self.commit_list.get_children())
@@ -2584,10 +2611,7 @@ class DesktopApp(tk.Tk):
         selection = self.commit_list.selection()
         if not selection:
             return ""
-        try:
-            return self.source_commit_items[int(selection[0])]["sha"]
-        except (ValueError, IndexError, KeyError):
-            return ""
+        return self.commit_rows.get(selection[0], "")
 
     def _commit_selected(self, _event=None):
         sha = self._selected_commit_sha()
@@ -2659,45 +2683,65 @@ class DesktopApp(tk.Tk):
     def _render_file_tree(self):
         self.files.delete(*self.files.get_children())
         self.file_tree_files.clear()
-        directories = {}
-        totals = {}
+        grouped = {group: [] for group in FILE_GROUP_ORDER}
         for index, item in enumerate(self.file_items):
-            filename = item.get("filename", "")
-            parts = filename.split("/")
-            parent = ""
-            for depth, part in enumerate(parts[:-1], 1):
-                path = tuple(parts[:depth])
-                if path not in directories:
-                    iid = f"dir:{len(directories)}"
-                    directories[path] = iid
-                    totals[iid] = {"count": 0, "add": 0, "delete": 0,
-                                   "add_known": True, "delete_known": True}
-                    self.files.insert(parent, "end", iid=iid, text=(part or "(empty)") + "/", open=True)
-                parent = directories[path]
-                total = totals[parent]
-                total["count"] += 1
-                for field, key in (("additions", "add"), ("deletions", "delete")):
-                    value = item.get(field)
-                    if type(value) is int and value >= 0:
-                        total[key] += value
-                    else:
-                        total[key + "_known"] = False
-            iid = f"file:{index}"
-            self.file_tree_files[iid] = index
-            additions, deletions = item.get("additions"), item.get("deletions")
-            self.files.insert(parent, "end", iid=iid, text=parts[-1] or filename or "(empty)",
-                              values=("", additions if type(additions) is int and additions >= 0 else "?",
-                                      deletions if type(deletions) is int and deletions >= 0 else "?"))
-        for iid, total in totals.items():
-            self.files.item(iid, values=(total["count"], total["add"] if total["add_known"] else "?",
-                                         total["delete"] if total["delete_known"] else "?"))
-        for parent in ("", *directories.values()):
-            children = self.files.get_children(parent)
-            ordered = sorted(children, key=lambda iid: (
-                0 if iid in totals else 1, self.files.item(iid, "text").casefold(),
-                self.files.item(iid, "text")))
-            for position, iid in enumerate(ordered):
-                self.files.move(iid, parent, position)
+            grouped[classify_compared_file(item.get("status"))].append(index)
+        titles = {
+            FILE_GROUP_BASE_ONLY: "仅 Base 有 / only in Base",
+            FILE_GROUP_SOURCE_ONLY: "仅 Source 有 / only in Source",
+            FILE_GROUP_BOTH: "双方修改 / changed in both",
+        }
+        for group in FILE_GROUP_ORDER:
+            indices = grouped[group]
+            group_iid = f"group:{group}"
+            self.files.insert("", "end", iid=group_iid, text=f"{titles[group]} ({len(indices)})",
+                              open=True, values=(len(indices), "", ""))
+            group_total = {"add": 0, "delete": 0, "add_known": True, "delete_known": True}
+            directories = {}
+            totals = {}
+            for index in indices:
+                item = self.file_items[index]
+                filename = item.get("filename", "")
+                parts = filename.split("/")
+                parent = group_iid
+                for depth, part in enumerate(parts[:-1], 1):
+                    path = tuple(parts[:depth])
+                    if path not in directories:
+                        iid = f"{group}:dir:{len(directories)}"
+                        directories[path] = iid
+                        totals[iid] = {"count": 0, "add": 0, "delete": 0,
+                                       "add_known": True, "delete_known": True}
+                        self.files.insert(parent, "end", iid=iid, text=(part or "(empty)") + "/", open=True)
+                    parent = directories[path]
+                    total = totals[parent]
+                    total["count"] += 1
+                    for field, key in (("additions", "add"), ("deletions", "delete")):
+                        value = item.get(field)
+                        if type(value) is int and value >= 0:
+                            total[key] += value
+                            group_total[key] += value
+                        else:
+                            total[key + "_known"] = False
+                            group_total[key + "_known"] = False
+                iid = f"{group}:file:{index}"
+                self.file_tree_files[iid] = index
+                additions, deletions = item.get("additions"), item.get("deletions")
+                self.files.insert(parent, "end", iid=iid, text=parts[-1] or filename or "(empty)",
+                                  values=("", additions if type(additions) is int and additions >= 0 else "?",
+                                          deletions if type(deletions) is int and deletions >= 0 else "?"))
+            for iid, total in totals.items():
+                self.files.item(iid, values=(total["count"], total["add"] if total["add_known"] else "?",
+                                             total["delete"] if total["delete_known"] else "?"))
+            self.files.item(group_iid, values=(len(indices),
+                                              group_total["add"] if group_total["add_known"] else "?",
+                                              group_total["delete"] if group_total["delete_known"] else "?"))
+            for parent in (group_iid, *directories.values()):
+                children = self.files.get_children(parent)
+                ordered = sorted(children, key=lambda iid: (
+                    0 if iid in totals else 1, self.files.item(iid, "text").casefold(),
+                    self.files.item(iid, "text")))
+                for position, iid in enumerate(ordered):
+                    self.files.move(iid, parent, position)
 
     def show_file(self, _event=None):
         selection = self.files.selection()

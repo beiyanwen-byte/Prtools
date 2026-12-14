@@ -105,6 +105,21 @@ PUSH_WORKFLOW = "build-and-push.yaml"
 POM_TAG_BRANCHES = ("env_d1_2b4", "env-d1-2b4")
 
 
+FILE_GROUP_BASE_ONLY = "base_only"
+FILE_GROUP_SOURCE_ONLY = "source_only"
+FILE_GROUP_BOTH = "both"
+FILE_GROUP_ORDER = (FILE_GROUP_BASE_ONLY, FILE_GROUP_SOURCE_ONLY, FILE_GROUP_BOTH)
+
+
+def classify_compared_file(status):
+    """Map a GitHub comparison status onto the branch pair difference."""
+    if status == "removed":
+        return FILE_GROUP_BASE_ONLY
+    if status == "added":
+        return FILE_GROUP_SOURCE_ONLY
+    return FILE_GROUP_BOTH
+
+
 def uses_pom_tag_suggestion(workflow_files, branch):
     return workflow_files == [PUSH_WORKFLOW] and branch in POM_TAG_BRANCHES
 
@@ -1090,11 +1105,12 @@ class DesktopBackend:
         self._record("fetch/tags", "ok", f"Fetched {len(new)} tags; {added} new and {updated} updated.")
         return {"count": len(new), "added": added, "updated": updated}
 
-    def _source_commit_log(self, source):
-        source_ref = f"refs/remotes/origin/{source}"
-        output = _git_output(
-            self.repository_path, "log", "--no-color", "--no-show-signature", "-z",
-            "--max-count=101", "--format=%H%x00%aI%x00%an%x00%s", source_ref, timeout=20)
+    def _commit_log(self, ref, exclude_ref=None):
+        arguments = ["log", "--no-color", "--no-show-signature", "-z",
+                     "--max-count=101", "--format=%H%x00%aI%x00%an%x00%s", ref]
+        if exclude_ref:
+            arguments.extend(["--not", exclude_ref])
+        output = _git_output(self.repository_path, *arguments, timeout=20)
         fields = output.split("\x00")
         if fields and fields[-1] == "":
             fields.pop()
@@ -1116,11 +1132,25 @@ class DesktopBackend:
         return [{key: value for key, value in item.items() if key != "_epoch"}
                 for item in commits[:100]], len(commits) > 100
 
+    def _source_commit_log(self, source):
+        return self._commit_log(f"refs/remotes/origin/{source}")
+
+    def _diverged_commit_logs(self, base, source):
+        """Commits that exist on only one side of the compared branch pair."""
+        base_ref = f"refs/remotes/origin/{base}"
+        source_ref = f"refs/remotes/origin/{source}"
+        base_only, base_truncated = self._commit_log(base_ref, source_ref)
+        source_only, source_truncated = self._commit_log(source_ref, base_ref)
+        return base_only, base_truncated, source_only, source_truncated
+
     def source_commit_detail(self, sha):
+        known = set()
+        for key in ("source_commits", "base_only_commits", "source_only_commits"):
+            known.update(item["sha"] for item in self.comparison.get(key, []) if isinstance(item, dict))
         if (not self.fetched or not self.comparison or not isinstance(sha, str)
                 or not re.fullmatch(r"[0-9a-fA-F]{40}", sha)
-                or sha not in {item["sha"] for item in self.comparison.get("source_commits", [])}):
-            raise DesktopBackendError("commit_unverified", "Select a commit from the current source history.")
+                or sha not in known):
+            raise DesktopBackendError("commit_unverified", "Select a commit from the current comparison history.")
         message = _git_output(self.repository_path, "show", "--no-color", "--no-show-signature",
                               "--no-patch", "--format=%B", sha, "--", timeout=20)
         safe_message = github_api.redact_text(message)
@@ -1689,6 +1719,9 @@ class DesktopBackend:
             result.get("base_sha", ""), result.get("source_sha", ""),
             truncated=not result.get("complete", False))
         result["source_commits"], result["source_commits_truncated"] = self._source_commit_log(source)
+        (result["base_only_commits"], result["base_only_commits_truncated"],
+         result["source_only_commits"], result["source_only_commits_truncated"]) = \
+            self._diverged_commit_logs(base, source)
         if not self._branch_fresh():
             raise DesktopBackendError("fetch_required", "Tracking branches changed; Fetch before comparing again.")
         self.comparison = result
