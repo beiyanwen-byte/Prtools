@@ -244,6 +244,7 @@ class DesktopBackend:
         # switching repositories does not discard it; only sign_out clears it.
         self._session_token = None
         self._session_manual = False
+        self._session_login = None
         self.login = None
         self.repository_info = None
         self.branches = []
@@ -329,6 +330,7 @@ class DesktopBackend:
         self._clear_repository()
         self._session_token = None
         self._session_manual = False
+        self._session_login = None
 
     def describe_repository(self, path):
         try:
@@ -389,16 +391,19 @@ class DesktopBackend:
                 raise self._connect_credential_error(error, "manual") from None
         elif self._session_token is not None:
             try:
-                login, metadata = self._verify_repository_credential(self._session_token, repository)
+                # The account was verified earlier in this session; only the
+                # target repository's access still needs proof.
+                metadata, _ = github_api._request(self._session_token, "GET", f"/repos/{repository}")
             except github_api.APIError as error:
                 if error.code == "github_auth_failed":
                     # A rejected credential must not be retried in this session.
                     self._session_token = None
                     self._session_manual = False
+                    self._session_login = None
                 else:
                     reused_error = error
             else:
-                token, source = self._session_token, "session"
+                login, token, source = self._session_login, self._session_token, "session"
         if token is None:
             try:
                 candidate = _credential_for_https_url(credential_url)
@@ -427,6 +432,7 @@ class DesktopBackend:
         self.manual_token = source == "manual" or (source == "session" and self._session_manual)
         self._session_token = token
         self._session_manual = self.manual_token
+        self._session_login = login
         self.login = login
         self.repository_info = {
             "repository": repository,
@@ -434,7 +440,9 @@ class DesktopBackend:
             "default_branch": metadata.get("default_branch") if isinstance(metadata.get("default_branch"), str) else "",
             "permissions": metadata.get("permissions") if isinstance(metadata.get("permissions"), dict) else {},
         }
-        self._record("connect", "ok", "GitHub identity and selected repository verified.")
+        self._record("connect", "ok",
+                     "Session credential reused; target repository access verified." if source == "session"
+                     else "GitHub identity and selected repository verified.")
         return {**self.repository_info, "login": login, "current_branch": current_branch}
 
     def connect_saved_repository(self, path, *, expected_repository=None):

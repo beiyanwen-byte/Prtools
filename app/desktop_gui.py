@@ -780,7 +780,7 @@ class DesktopApp(tk.Tk):
             self.origin_url.set(origin_url)
             self._connect_failed(error, manual_token=token is not None)
 
-        self._run_async("验证账号与仓库并读取本地缓存… / Verifying account and repository and reading cache…",
+        self._run_async("校验目标仓库权限并读取本地缓存… / Checking repository access and reading cache…",
                         work, self._connected, on_error=failed, read_only=True, refresh_activity=False)
 
     def _connect_failed(self, error, *, manual_token=False):
