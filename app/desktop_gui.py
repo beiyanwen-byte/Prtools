@@ -19,7 +19,7 @@ except (ImportError, OSError):
     report_tk_startup_error()
     raise SystemExit(1)
 
-from desktop_backend import (POM_TAG_BRANCHES, PUSH_WORKFLOW, DesktopBackendError,
+from desktop_backend import (DEPLOY_WORKFLOW, POM_TAG_BRANCHES, PUSH_WORKFLOW, DesktopBackendError,
                              allows_tag_creation, uses_pom_tag_suggestion)
 from desktop_client import DesktopBackendClient
 from environment_check import run_environment_check
@@ -2353,7 +2353,13 @@ class DesktopApp(tk.Tk):
         create_button.pack(side="right", padx=4)
         pom_suggestion = uses_pom_tag_suggestion(workflow_files, branch)
         refresh_suggestion = branch == "env-d1"
-        pending = {"suggestion": pom_suggestion or refresh_suggestion or branch in self.tag_suggestion_branches}
+        configured_rule = branch in self.tag_suggestion_branches
+        # A deploy-only repository offers the built-in increment rule for every
+        # branch, so the dialog must wait for that suggestion as well.
+        builtin_suggestion = (workflow_files == [DEPLOY_WORKFLOW]
+                              and not pom_suggestion and not configured_rule)
+        pending = {"suggestion": pom_suggestion or refresh_suggestion or builtin_suggestion
+                   or configured_rule}
         generation = self._connection_generation
 
         def current_target():

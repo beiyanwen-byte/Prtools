@@ -1582,7 +1582,9 @@ class DesktopBackend:
         refreshed = branch == "env-d1"
         if rule is not None:
             prefix, suffix = rule["prefix"], rule["suffix"]
-        elif refreshed:
+        elif files == [DEPLOY_WORKFLOW]:
+            # A deploy-only repository shares one built-in increment rule for
+            # every branch; env-d1 used to be the only branch covered by it.
             prefix, suffix = "v1.0.", "-2b4"
         else:
             return {"suggestion": "", "matched_count": 0}
