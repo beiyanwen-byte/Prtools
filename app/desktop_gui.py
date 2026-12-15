@@ -26,6 +26,9 @@ from desktop_client import DesktopBackendClient
 from environment_check import run_environment_check
 
 
+REFRESH_LABEL = "刷新 / Refresh"
+RETRY_LABEL = "尝试刷新 / Retry"
+TAG_COMPUTING = "计算中 / Computing"
 WORKFLOW_ENVIRONMENTS = ((None, "全部 / All"), ("d1", "D1"), ("t1", "T1"))
 WORKFLOW_STATUSES = ("仅成功 / Succeeded", "全部状态 / All statuses")
 WORKFLOW_SELECT_RUN = "选择运行查看详情 / Select a run to view details"
@@ -290,7 +293,7 @@ class DesktopApp(tk.Tk):
         ttk.Label(tag_controls, text="搜索 Tag").grid(row=0, column=2, padx=(0, 6))
         self.tag_search_entry = ttk.Entry(tag_controls, textvariable=self.tag_search, state="disabled")
         self.tag_search_entry.grid(row=0, column=3, sticky="ew")
-        self.tag_refresh_button = ttk.Button(tag_controls, text="刷新 / Refresh", command=self.refresh_tags, state="disabled")
+        self.tag_refresh_button = ttk.Button(tag_controls, text=REFRESH_LABEL, command=self.refresh_tags, state="disabled")
         self.tag_refresh_button.grid(row=0, column=4, padx=(6, 0))
         self.tag_related_checkbox = ttk.Checkbutton(
             tag_controls, text="查找其他可达 / Find other reachable",
@@ -336,7 +339,7 @@ class DesktopApp(tk.Tk):
         ttk.Label(workflow_header, text="Workflow · 只读 / Read only").grid(row=0, column=0, sticky="w")
         self.workflow_name_entry = ttk.Entry(workflow_header, textvariable=self.workflow_name, width=28, state="readonly")
         self.workflow_name_entry.grid(row=0, column=1, padx=(6, 0))
-        self.workflow_refresh_button = ttk.Button(workflow_header, text="刷新 / Refresh",
+        self.workflow_refresh_button = ttk.Button(workflow_header, text=REFRESH_LABEL,
                                                    command=lambda: self.load_workflow_tags(reset=True, revalidate_tags=True))
         self.workflow_refresh_button.grid(row=0, column=2, padx=(6, 0))
         self.workflow_more_button = ttk.Button(workflow_header, text="加载更多 / Load more",
@@ -2208,13 +2211,20 @@ class DesktopApp(tk.Tk):
             self.tag_candidate_frame.grid_remove()
         matching_targets = {tag["sha"].casefold() for tag in matches if tag.get("sha")}
         use_history = bool(tag_query or self.tag_show_related.get())
+        history_pending = bool(use_history and not self._tag_preview_checking
+                               and (self._pending_tag_history or self._tag_history_after_id))
         related_by_branch = {}
         if use_history:
             for sha in matching_targets:
                 known = self._tag_history.get(sha, {})
                 tags = [tag for tag in self._tag_exact_by_sha[sha] if tag_query in tag["name"].casefold()]
+                # The backend keeps exact (tip branches) and related (other
+                # containing branches) disjoint; skipping an exact name here
+                # only guards against a producer that reports both.
+                exact_names = set(known.get("exact", []))
                 for name in known.get("related", []):
-                    related_by_branch.setdefault(name, []).extend(tags)
+                    if name not in exact_names:
+                        related_by_branch.setdefault(name, []).extend(tags)
         exact = []
         related = []
         workflow_files = self._tag_workflow_files()
@@ -2241,7 +2251,19 @@ class DesktopApp(tk.Tk):
         y = 0
         for branch, shown_tags, tip_match, _latest in visible:
             name = branch.get("name", "")
-            tag_names = ", ".join(tag["name"] for tag in shown_tags) or "— 未知是否有可达 Tag / Reachable tags unknown —"
+            branch_sha = (branch.get("sha") or "").casefold()
+            # While the association lookup is queued or running, the reachable
+            # tags of this target are unknown: show the computing placeholder
+            # so the first screen paints exact matches right away.
+            computing = (history_pending and branch_sha and branch_sha in matching_targets
+                         and branch_sha not in self._tag_history)
+            tag_names_joined = ", ".join(tag["name"] for tag in shown_tags)
+            if computing:
+                tag_names = TAG_COMPUTING
+            elif tag_names_joined:
+                tag_names = tag_names_joined
+            else:
+                tag_names = "— 未知是否有可达 Tag / Reachable tags unknown —"
             relation = ("分支头匹配 / Fetched tip match" if tag_query and tip_match else
                         "关联分支 / Reachable branch" if tag_query else "")
             branch_label = f"origin/{name}" + ("\n" + relation if relation else "")
@@ -3332,6 +3354,17 @@ class DesktopApp(tk.Tk):
                     "then review the confirmation.")
         return "条件已满足；仍须在确认窗口检查并确认 / Ready; review and confirm before creating."
 
+    def _tags_need_retry(self):
+        # AC-1: a connected view that is not fresh (never loaded, failed, or
+        # expired) offers a retry; a successful load returns to Refresh even
+        # when the result is legitimately empty.
+        return bool(self.repo_info and not self.tags_fresh)
+
+    def _workflow_needs_retry(self):
+        if not self.repo_info:
+            return False
+        return bool(not self.workflow_loaded or self._workflow_load_error or self._workflow_stale)
+
     def _update_controls(self):
         state = "disabled" if self.busy else "normal"
         can_switch = not self.busy or self._read_only_worker
@@ -3358,16 +3391,22 @@ class DesktopApp(tk.Tk):
         self.reviewer_remove_button.configure(state="normal" if self.selected_reviewers and not self.busy else "disabled")
         self.save_button.configure(state="normal" if self.repo_info and not self.busy and not branch_input_pending else "disabled")
         self.fetch_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
-        self.tag_refresh_button.configure(state="normal" if self.repo_info and (not self.busy or self._association_worker)
-                                          and not self._pending_ref_refresh else "disabled")
+        tag_retry = self._tags_need_retry()
+        self.tag_refresh_button.configure(
+            state="normal" if self.repo_info and (not self.busy or self._association_worker)
+            and not self._pending_ref_refresh else "disabled",
+            text=RETRY_LABEL if tag_retry else REFRESH_LABEL)
         tag_search_state = "normal" if self.repo_info else "disabled"
         self.tag_branch_search_entry.configure(state=tag_search_state)
         self.tag_search_entry.configure(state=tag_search_state)
         self.tag_related_checkbox.configure(
             state="normal" if tag_search_state == "normal" and self._tag_snapshot and self._tag_names else "disabled")
         workflow_ready = bool(self.repo_info and not self.busy)
-        self.workflow_refresh_button.configure(state="normal" if self.repo_info and (workflow_ready or self._association_worker)
-                                               and not self._workflow_revalidate_pending else "disabled")
+        workflow_retry = self._workflow_needs_retry()
+        self.workflow_refresh_button.configure(
+            state="normal" if self.repo_info and (workflow_ready or self._association_worker)
+            and not self._workflow_revalidate_pending else "disabled",
+            text=RETRY_LABEL if workflow_retry else REFRESH_LABEL)
         self.workflow_more_button.configure(
             state="normal" if workflow_ready and self.workflow_loaded and self.workflow_has_more else "disabled")
         self.workflow_name_entry.configure(state="readonly" if workflow_ready else "disabled")
