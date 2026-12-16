@@ -28,6 +28,14 @@ from environment_check import run_environment_check
 
 REFRESH_LABEL = "刷新 / Refresh"
 RETRY_LABEL = "尝试刷新 / Retry"
+CREDENTIAL_STORAGE_WARNING = (
+    "连接成功；但 Token 未能安全保存，仅本次会话可用 / "
+    "Connected successfully; token not saved; session only"
+)
+CREDENTIAL_READ_WARNING = (
+    "连接成功；但保存的安全凭据不可读，已使用 Git 凭据回退 / "
+    "Connected successfully; saved secure credentials unavailable, Git credential fallback used"
+)
 TAG_COMPUTING = "计算中 / Computing"
 WORKFLOW_ENVIRONMENTS = ((None, "全部 / All"), ("d1", "D1"), ("t1", "T1"))
 WORKFLOW_STATUSES = ("仅成功 / Succeeded", "全部状态 / All statuses")
@@ -63,6 +71,7 @@ class DesktopApp(tk.Tk):
         self._saved_branches_pending = {}
         self._connected_draft = None
         self._connection_notice = ""
+        self._local_activity_records = []
         self.repo_info = None
         self.remote_fresh = False
         self.tags_fresh = False
@@ -927,12 +936,23 @@ class DesktopApp(tk.Tk):
         self._connection_notice = ""
         if info.get("credential_storage_warning"):
             hint = info.get("credential_storage_hint", "")
-            self._connection_notice = ("；Token 未能安全保存，仅本次使用 / Token not saved; session only"
-                                       + (f"；{hint}" if hint else ""))
+            self._connection_notice = CREDENTIAL_STORAGE_WARNING + (f"；{hint}" if hint else "")
+            activity_detail = CREDENTIAL_STORAGE_WARNING
         elif info.get("credential_read_warning"):
-            self._connection_notice = "；无法读取安全凭据，已使用 Git 凭据 / Secure credentials unavailable; Git credential used"
+            self._connection_notice = CREDENTIAL_READ_WARNING
+            activity_detail = CREDENTIAL_READ_WARNING
+        else:
+            activity_detail = ""
+        if self._connection_notice:
+            self._local_activity_records.append({
+                "time": datetime.now().astimezone().strftime("%H:%M:%S"),
+                "stage": "credential",
+                "outcome": "warning",
+                "detail": activity_detail,
+            })
         self.status.set(f"已连接 {info['repository']} ({visibility})；{cache_notice}；等待刷新 / Refresh pending"
-                        + self._connection_notice)
+                        + (f"；{self._connection_notice}" if self._connection_notice else ""))
+        self._connection_notice = ""
         self._update_controls()
         self._initial_fetch_pending = True
         self._initial_fetch_after_id = self.after_idle(self._start_initial_fetch)
@@ -1012,7 +1032,7 @@ class DesktopApp(tk.Tk):
         self.status.set(
             f"Fetch 完成：{fetch['count']} 个远程分支，新增 {fetch['added']}，更新 {fetch['updated']} / "
             f"Fetch complete: {fetch['count']} branches, {fetch['added']} new, {fetch['updated']} updated"
-            + (f" · {fetch['tags_count']} Tags" if combined else "") + self._connection_notice)
+            + (f" · {fetch['tags_count']} Tags" if combined else ""))
         if any(name and name not in self.remote_branch_shas for name in wanted):
             self.status.set(self.status.get() + "；原选分支已不可用，请重新选择 / A selected branch is unavailable; select it again")
         if not combined:
@@ -1064,8 +1084,7 @@ class DesktopApp(tk.Tk):
         self.tag_load_pending = False
         self._tag_freshness_notice = "刷新失败，已显示数据过期；请重试 / Refresh failed; displayed data is stale. Retry."
         self._render_branch_tags(preserve_scroll=True)
-        self.status.set(f"Fetch 失败；缓存可能过期 / Fetch failed; cache may be stale: {error.message}"
-                        + self._connection_notice)
+        self.status.set(f"Fetch 失败；缓存可能过期 / Fetch failed; cache may be stale: {error.message}")
         if initial and self.notebook.select() == str(self.workflow_tab):
             self._queue_workflow_load()
 
@@ -2678,7 +2697,13 @@ class DesktopApp(tk.Tk):
                         self.backend.activity, self._render_activity)
 
     def _render_activity(self, result):
-        records = result.get("records", []) if isinstance(result, dict) else []
+        backend_records = result.get("records", []) if isinstance(result, dict) else []
+        local_records = list(self._local_activity_records)
+        insert_at = 0
+        for index, item in enumerate(backend_records):
+            if item.get("stage") == "connect":
+                insert_at = index + 1
+        records = backend_records[:insert_at] + local_records + backend_records[insert_at:]
         self.activity_view.delete(*self.activity_view.get_children())
         if not records:
             self.activity_view.insert("", "end", iid="empty", values=(
@@ -3103,6 +3128,7 @@ class DesktopApp(tk.Tk):
         self._saved_branches_pending.clear()
         self._connected_draft = None
         self._connection_notice = ""
+        self._local_activity_records.clear()
         self._initial_fetch_pending = False
         if self._initial_fetch_after_id:
             self.after_cancel(self._initial_fetch_after_id)
