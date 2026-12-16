@@ -44,6 +44,33 @@ def _tk_available():
         return False
 
 
+def _tk_version():
+    """Return tkinter.TkVersion as a float, or None when Tk is unavailable."""
+    try:
+        import tkinter
+    except (ImportError, RuntimeError, OSError):
+        return None
+    version = getattr(tkinter, "TkVersion", None)
+    try:
+        return float(version)
+    except (TypeError, ValueError):
+        return None
+
+
+TK_OLD_HINT_MACOS = (
+    "检测到旧系统 Tk (<8.6)，建议安装 python.org 官方 Python (自带 Tk 9.0) "
+    "或执行 brew install python-tk / Old system Tk (<8.6) detected; "
+    "install python.org Python (Tk 9.0) or run brew install python-tk"
+)
+
+
+def old_tk_hint(platform_name, tk_version):
+    """Return a non-blocking old-Tk upgrade hint, or None when not applicable."""
+    if platform_name != "macos" or tk_version is None or tk_version >= 8.6:
+        return None
+    return TK_OLD_HINT_MACOS
+
+
 def tk_install_hint(platform_name):
     if platform_name == "windows":
         return "Enable Tcl/Tk when installing Python from python.org."
@@ -87,9 +114,18 @@ def run_environment_check():
         failures.append({"code": "ssh_missing", "message": "OpenSSH is unavailable.",
                          "hint": "Install and configure OpenSSH for SSH remotes."})
 
+    hints = []
+    if platform_name == "macos" and tk_ok:
+        hint = old_tk_hint(platform_name, _tk_version())
+        if hint:
+            hints.append(hint)
+
     import sys
-    return {"platform": platform_name, "python": _python_version(),
-            "python_ok": python_ok, "tk_ok": tk_ok, "git_ok": git_ok,
-            "ssh_ok": ssh_ok, "wsl": platform_name == "wsl",
-            "ok": not failures, "failures": failures,
-            "python_executable_available": bool(sys.executable)}
+    result = {"platform": platform_name, "python": _python_version(),
+              "python_ok": python_ok, "tk_ok": tk_ok, "git_ok": git_ok,
+              "ssh_ok": ssh_ok, "wsl": platform_name == "wsl",
+              "ok": not failures, "failures": failures,
+              "python_executable_available": bool(sys.executable)}
+    if hints:
+        result["hints"] = hints
+    return result
