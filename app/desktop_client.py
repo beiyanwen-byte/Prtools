@@ -222,6 +222,9 @@ class DesktopBackendClient:
     def list_branch_tags(self, *, sync=True):
         return self.call("list_branch_tags", sync=sync)
 
+    def reachable_tags(self, sha, query):
+        return self.call("reachable_tags", sha=sha, query=query)
+
     def tag_branch_associations(self, *, sha, snapshot=None, run_id=None, attempt=None):
         if snapshot is not None:
             if run_id is not None or attempt is not None:
@@ -239,6 +242,9 @@ class DesktopBackendClient:
 
     def workflow_run_jobs(self, run_id):
         return self.call("workflow_run_jobs", run_id=run_id)
+
+    def prepare_online_tag(self, branch):
+        return self.call("prepare_online_tag", branch=branch)
 
     def suggest_tag_name(self, branch):
         return self.call("suggest_tag_name", branch=branch)

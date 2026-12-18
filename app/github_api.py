@@ -714,6 +714,16 @@ class GitHubAPI:
             raise APIError("github_invalid_response", "GitHub returned invalid branch metadata.", 502)
         return {"name": branch, "sha": sha}
 
+    def workflow_files(self, repository):
+        owner, name = _repo_parts(repository)
+        path = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/contents/.github/workflows"
+        entries, _ = self._get(path)
+        if (not isinstance(entries, list) or len(entries) >= 1000
+                or any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                       for item in entries)):
+            raise APIError("github_invalid_response", "Cannot verify the default branch workflows.", 502)
+        return [item["name"] for item in entries if item.get("type") == "file"]
+
     def create_tag(self, repository, tag, sha):
         owner, name = _repo_parts(repository)
         if (not _branch_valid(tag) or not isinstance(sha, str)

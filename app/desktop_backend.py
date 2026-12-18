@@ -286,6 +286,7 @@ class DesktopBackend:
         self._checkout = None
         self._observed = None
         self._verified_heads = None
+        self._online_tag_target = None
         self._tag_truth = None
         self._synced_tag_targets = None
         self._workflow_stale = False
@@ -558,6 +559,7 @@ class DesktopBackend:
         self._graph_retryable = False
 
     def _invalidate_branches(self):
+        self._online_tag_target = None
         self.fetched = False
         self._verified_heads = None
         self.comparison = self.inspection = None
@@ -568,6 +570,10 @@ class DesktopBackend:
         self._workflow_stale = self._workflow_stale or self.workflow_state is not None
 
     def _invalidate_tags(self):
+        # The verified online target survives a Tag cache invalidation: a
+        # rejected name or an uncertain write must not spend the result of an
+        # online verification. It is cleared on a target mismatch, a moved or
+        # missing branch, and after a successful write.
         self.tags_fresh = False
         self._remote_tag_names = self._tag_truth = self._synced_tag_targets = None
         self._invalidate_workflow()
@@ -1051,6 +1057,12 @@ class DesktopBackend:
             self._freeze_branches = True
             if include_tags:
                 self._freeze_tags = True
+            names = [row["name"] for row in self._branch_display["branches"]]
+            if len(set(map(str.casefold, names))) < len(names):
+                message = ("本地分支缓存中有仅大小写不同的名称，可能导致同步失败。创建 Tag 可单独核对 GitHub 分支。"
+                           " / Case-colliding branch names in cache. Create tag can verify a branch online.")
+                self._record("fetch", "error", message)
+                raise DesktopBackendError("git_ref_case_conflict", message) from None
             self._record("fetch", "error", "Origin sync failed; raw Git output was suppressed.")
             raise DesktopBackendError(
                 "git_sync_failed" if include_tags else "git_fetch_failed",
@@ -1254,6 +1266,62 @@ class DesktopBackend:
         self._tag_display = {"snapshot": self._snapshot, "branches": branches, "tags": tags, "limited": limited}
         return {**self._tag_display, "cache_state": state, "tags_fresh": self.tags_fresh and resolved,
                 "branches_fresh": self.fetched, "workflow_stale": self._workflow_stale}
+
+    def reachable_tags(self, sha, query):
+        self._check_checkout()
+        if (not isinstance(sha, str) or not _SHA.fullmatch(sha) or not isinstance(query, str)
+                or not self._tag_display or not any(row["sha"] == sha for row in self._tag_display["branches"])):
+            raise DesktopBackendError("branch_changed", "Refresh the branch list before checking history.")
+        # The result belongs to the branch list that supplied this SHA.
+        snapshot = self._tag_display.get("snapshot")
+        changed = DesktopBackendError("snapshot_changed", "Local tracking references or history changed; reload the preview.")
+        try:
+            refs = self._observe()
+        except DesktopBackendError as error:
+            if error.code == "git_refs_unavailable":
+                raise changed from None
+            raise
+        evidence, shallow = self._local_context(refs)
+        if evidence is None or not self._local_object_reads_safe():
+            raise DesktopBackendError("history_unavailable", "Local history cannot be checked safely.")
+        # The answer belongs to the branch list that supplied this SHA. When
+        # the local refs moved after that list was built, the old head is no
+        # longer a current branch and the caller must reload the preview.
+        if not self._freeze_branches and sha not in set(self._direct(refs[0], _HEADS).values()):
+            raise DesktopBackendError("branch_changed", "Refresh the branch list before checking history.")
+        # Local tags are display-only; never publish them as verified origin refs.
+        namespaces = (_TAGS,) if self.tags_fresh else (_TAGS, "refs/tags")
+        # A stale Tag cache also reads the user's local refs/tags, so a local
+        # Tag added or removed during the lookup must discard the result.
+        local_tags = None if self.tags_fresh else self._local_tag_refs(changed)
+        result = self._local_run("for-each-ref", f"--merged={sha}", "--sort=-creatordate",
+                                 _REF_FORMAT, *namespaces, timeout=15)
+        groups = self._parse_refs(result, *namespaces)
+        names = []
+        query = query.casefold()
+        for line in result.stdout.splitlines():
+            ref = line.partition("\t")[0]
+            for ns, group in zip(namespaces, groups):
+                if ref in group and not group[ref][1]:
+                    name = ref[len(ns) + 1:]
+                    if query in name.casefold() and name not in names:
+                        names.append(name)
+                    break
+            if len(names) == 5:
+                break
+        if local_tags is not None and self._local_tag_refs(changed) != local_tags:
+            raise changed
+        # The answer must belong to the same local snapshot as the branch list
+        # that requested it; a concurrent Fetch or history change discards it.
+        self._check_association_context(refs, evidence, shallow, changed)
+        return {"names": names, "shallow": shallow, "local": not self.tags_fresh, "snapshot": snapshot}
+
+    def _local_tag_refs(self, changed):
+        """Read the user's local Tag refs so a concurrent change invalidates a result."""
+        try:
+            return self._refs("refs/tags")[0]
+        except DesktopBackendError:
+            raise changed from None
 
     def _origin_tag_targets(self, *, names_only=False):
         try:
@@ -1601,16 +1669,41 @@ class DesktopBackend:
         self._record("tags/suggest", "ok", "Read the selected branch project version from pom.xml.")
         return {"suggestion": suggestion, "matched_count": 0, "source": "pom"}
 
+    def _online_tag_workflow(self, api, branch):
+        files = sorted({DEPLOY_WORKFLOW, PUSH_WORKFLOW}.intersection(api.workflow_files(self.repository)))
+        if files != self._branch_display.get("workflow_files") or not allows_tag_creation(files, branch):
+            raise DesktopBackendError("tag_workflow_unavailable", "GitHub workflow differs from the supported local workflow.")
+        return files
+
+    def prepare_online_tag(self, branch):
+        self._online_tag_target = None
+        if not self._freeze_branches or branch not in {row["name"] for row in self._branch_display["branches"]}:
+            raise DesktopBackendError("branch_unverified", "Select a cached branch after a failed Fetch.")
+        api = self._api()
+        try:
+            self._online_tag_workflow(api, branch)
+            tip = api.branch_tip(self.repository, branch)
+        except github_api.APIError as error:
+            self._raise_api_error(error)
+        self._check_checkout()
+        self._online_tag_target = (branch, tip["sha"])
+        return tip
+
     def suggest_tag_name(self, branch):
-        if not self._branch_fresh() or branch not in {item["name"] for item in self.branches}:
-            raise DesktopBackendError("branch_unverified", "Fetch origin and select a remote branch first.")
-        files = self._require_tag_workflow(branch)
+        online = self._online_tag_target is not None and self._online_tag_target[0] == branch
+        if online:
+            files = self._branch_display["workflow_files"]
+            sha = self._online_tag_target[1]
+        else:
+            if not self._branch_fresh() or branch not in {item["name"] for item in self.branches}:
+                raise DesktopBackendError("branch_unverified", "Fetch origin and select a remote branch first.")
+            files = self._require_tag_workflow(branch)
+            sha = next(item["sha"] for item in self.branches if item["name"] == branch)
         if uses_pom_tag_suggestion(files, branch):
-            branch_info = next(item for item in self.branches if item["name"] == branch)
-            return self._pom_tag_suggestion(branch_info.get("sha"))
+            return self._pom_tag_suggestion(sha)
         rules = self.load_settings().get("tag_rules", {})
         rule = next((item for item in rules.get("suggestions", []) if item["branch"] == branch), None)
-        refreshed = branch == "env-d1"
+        refreshed = branch == "env-d1" and not online
         if rule is not None:
             prefix, suffix = rule["prefix"], rule["suffix"]
         elif files == [DEPLOY_WORKFLOW]:
@@ -1624,7 +1717,7 @@ class DesktopBackend:
             # env-d1 suggestions must include tags created after the Tags page was loaded.
             self.fetch_remote_tags()
         cached_names = self._remote_tag_names if self.tags_fresh else None
-        cached = cached_names is not None or self._tag_truth is not None
+        cached = not online and (cached_names is not None or self._tag_truth is not None)
         if cached:
             names = cached_names if cached_names is not None else self._tag_truth.keys()
         else:
@@ -1657,34 +1750,56 @@ class DesktopBackend:
             raise DesktopBackendError("confirmation_required", "Review and confirm the remote tag before creating it.")
         self._record("tag/create", "started", "Explicitly confirmed remote Tag creation; checking branch and name.")
         try:
-            if not self._branch_fresh() or branch not in {item["name"] for item in self.branches}:
-                raise DesktopBackendError("branch_unverified", "Fetch origin and select a remote branch first.")
-            if not self.tags_fresh:
-                raise DesktopBackendError("tag_sync_failed", "Refresh Tags before creating a remote tag.")
-            self._require_tag_workflow(branch)
+            online = self._online_tag_target is not None
+            if online:
+                # The verified target stays usable until the write is actually
+                # attempted: a rejected name or a failed pre-check must not
+                # force the user to repeat the online verification.
+                target = self._online_tag_target
+                if target != (branch, expected_sha):
+                    self._online_tag_target = None
+                    raise DesktopBackendError("branch_changed", "Reopen Create tag and review the GitHub branch tip.")
+            else:
+                if not self._branch_fresh() or branch not in {item["name"] for item in self.branches}:
+                    raise DesktopBackendError("branch_unverified", "Fetch origin and select a remote branch first.")
+                if not self.tags_fresh:
+                    raise DesktopBackendError("tag_sync_failed", "Refresh Tags before creating a remote tag.")
+                self._require_tag_workflow(branch)
+                branch_info = next(item for item in self.branches if item["name"] == branch)
+                if not isinstance(expected_sha, str) or expected_sha != branch_info["sha"]:
+                    raise DesktopBackendError("branch_changed", "The confirmed branch tip does not match. Refresh and review again.")
             if not github_api._branch_valid(tag_name):
                 raise DesktopBackendError("invalid_tag", "Enter a valid tag name.")
-            branch_info = next(item for item in self.branches if item["name"] == branch)
-            if not isinstance(expected_sha, str) or expected_sha != branch_info["sha"]:
-                raise DesktopBackendError("branch_changed", "The confirmed branch tip does not match. Refresh and review again.")
             api = self._api()
             try:
+                if online:
+                    self._online_tag_workflow(api, branch)
                 current = api.branch_tip(self.repository, branch)
-                if current["sha"] != branch_info["sha"]:
+                if current["sha"] != expected_sha:
                     self._invalidate_branches()
                     raise DesktopBackendError(
-                        "branch_changed", "The selected branch moved; Fetch again before creating a tag.")
-                if not self._branch_fresh() or not self.tags_fresh:
+                        "branch_changed", "分支已更新，请重新核对 / The selected branch moved; review its tip again.")
+                if online:
+                    self._check_checkout()
+                elif not self._branch_fresh() or not self.tags_fresh:
                     raise DesktopBackendError("branch_changed", "Tracking references changed; refresh and review again.")
                 created = api.create_tag(self.repository, tag_name, current["sha"])
             except github_api.APIError as error:
                 if error.code in ("tag_exists", "github_write_uncertain"):
                     self._invalidate_tags()
                     self._invalidate_context()
+                if error.code == "branch_not_found":
+                    # The verified branch is gone: the target no longer matches
+                    # anything and the user has to verify a branch again.
+                    self._online_tag_target = None
+                    raise DesktopBackendError(
+                        "branch_changed", "分支已不存在，请重新核对 / The selected branch no longer exists; review it again.") from None
                 if error.code == "tag_exists":
                     raise DesktopBackendError(
                         "tag_exists", "That tag already exists on GitHub; nothing was changed.") from None
                 self._raise_api_error(error)
+            if online:
+                self._online_tag_target = None
             self._record("tag/create", "ok", "Remote tag created at the selected branch tip.")
             self._invalidate_tags()
             self._invalidate_context()

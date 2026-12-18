@@ -37,6 +37,9 @@ CREDENTIAL_READ_WARNING = (
     "Connected successfully; saved secure credentials unavailable, Git credential fallback used"
 )
 TAG_COMPUTING = "计算中 / Computing"
+# At most this many distinct branch heads are checked for reachable Tags in
+# one automatic pass; a wider filter must be narrowed by the user.
+REACHABLE_TAG_LIMIT = 32
 WORKFLOW_ENVIRONMENTS = ((None, "全部 / All"), ("d1", "D1"), ("t1", "T1"))
 WORKFLOW_STATUSES = ("仅成功 / Succeeded", "全部状态 / All statuses")
 WORKFLOW_SELECT_RUN = "选择运行查看详情 / Select a run to view details"
@@ -115,6 +118,9 @@ class DesktopApp(tk.Tk):
         self._tag_names = []
         self._tag_exact_by_sha = {}
         self._tag_history = {}
+        self._reachable_by_tip = {}
+        self._reachable_pending = []
+        self._reachable_inflight = set()
         self._tag_history_after_id = None
         self._pending_tag_history = None
         self._pending_tag_preview = None
@@ -122,6 +128,7 @@ class DesktopApp(tk.Tk):
         self._tag_preview_failed = False
         self._tag_history_scope = 0
         self._tag_sync_blocked = False
+        self._online_tag_available = False
         self.workflow_loaded = False
         self._workflow_generation = 0
         self._workflow_stale = False
@@ -190,6 +197,8 @@ class DesktopApp(tk.Tk):
         self.branch_tag_data = []
         self.tag_rows = {}
         self._tag_dialog = None
+        self._pending_tag_branch = None
+        self._verifying_tag_branch = None
         self.status = tk.StringVar(value="选择本地 GitHub 仓库，然后连接 / Select a local GitHub repository")
 
         self.branch_suggestion_values = tk.StringVar()
@@ -1021,6 +1030,7 @@ class DesktopApp(tk.Tk):
                         update_status=not initial, read_only=True)
 
     def _begin_ref_sync(self, *, combined):
+        self._online_tag_available = False
         self.remote_fresh = False
         self.tags_fresh = False
         self.tag_load_pending = False
@@ -1126,7 +1136,11 @@ class DesktopApp(tk.Tk):
         self.remote_fresh = False
         self.tags_fresh = False
         self.tag_load_pending = False
-        self._tag_freshness_notice = "刷新失败，已显示数据过期；请重试 / Refresh failed; displayed data is stale. Retry."
+        self._online_tag_available = error.code in ("git_ref_case_conflict", "git_fetch_failed", "git_sync_failed")
+        self._tag_freshness_notice = (
+            "列表过期，创建 Tag 时将在线核对所选分支 / Stale list; Create tag verifies the branch on GitHub"
+            if self._online_tag_available else
+            "刷新失败，已显示数据过期；请重试 / Refresh failed; displayed data is stale. Retry.")
         self._render_branch_tags(preserve_scroll=True)
         self.status.set(f"Fetch 失败；缓存可能过期 / Fetch failed; cache may be stale: {error.message}")
         if initial and self.notebook.select() == str(self.workflow_tab):
@@ -2138,6 +2152,8 @@ class DesktopApp(tk.Tk):
         self._render_branch_tags()
 
     def _cancel_tag_history(self):
+        self._reachable_pending.clear()
+        self._reachable_by_tip.clear()
         self._tag_history_scope += 1
         self._pending_tag_history = None
         self._pending_tag_preview = None
@@ -2147,6 +2163,8 @@ class DesktopApp(tk.Tk):
             self._tag_history_after_id = None
 
     def _leave_tag_details(self):
+        self._pending_tag_branch = None
+        self._verifying_tag_branch = None
         self._cancel_tag_history()
 
     def _invalidate_tag_associations(self):
@@ -2156,7 +2174,8 @@ class DesktopApp(tk.Tk):
 
     def _queue_tag_preview(self, *, debounce=False, recover=True):
         self._cancel_tag_history()
-        if not self.repo_info or not self._tag_tab_is_selected() or self._initial_fetch_pending:
+        if (not self.repo_info or not self._tag_tab_is_selected() or self._initial_fetch_pending
+                or self._online_tag_available):
             return
         scope = (self._connection_generation, self._tag_snapshot_generation, self._tag_history_scope)
         self._tag_preview_checking = True
@@ -2359,6 +2378,55 @@ class DesktopApp(tk.Tk):
         self.tag_list.yview_scroll(-int(event.delta / 120) * 3, "units")
         return "break"
 
+    def _load_reachable_tags(self):
+        if (not self._reachable_pending or not self._tag_tab_is_selected() or self._tag_preview_checking
+                or self._initial_fetch_pending or self.busy
+                or not (self.tags_fresh or self._online_tag_available or self._tag_sync_blocked)):
+            return
+        # A branch head that is already being checked must not be queued twice:
+        # a re-render while the read-only lookup is running would otherwise
+        # repeat the same local history query.
+        sha = next((candidate for candidate in self._reachable_pending
+                    if candidate not in self._reachable_inflight), None)
+        if sha is None:
+            return
+        self._reachable_pending.remove(sha)
+        self._reachable_inflight.add(sha)
+        scope = (self._connection_generation, self._tag_snapshot_generation, self._tag_history_scope)
+        query = self.tag_search.get().strip()
+        snapshot = self._tag_snapshot
+
+        def failed(error):
+            self._reachable_inflight.discard(sha)
+            if not self._tag_history_current(scope):
+                return
+            if error.code in ("snapshot_changed", "branch_changed"):
+                # The branch list or the local history moved: every per-branch
+                # result belongs to the old snapshot and must not stay visible.
+                self._local_refs_changed()
+                return
+            self._reachable_by_tip[sha] = {"error": error.message, "code": error.code}
+            self._render_branch_tags(preserve_scroll=True)
+
+        def loaded(result):
+            self._reachable_inflight.discard(sha)
+            if not self._tag_history_current(scope):
+                return
+            if result.get("snapshot") != snapshot:
+                failed(DesktopBackendError("snapshot_changed", "Local refs changed."))
+                return
+            self._reachable_by_tip[sha] = result
+            self._render_branch_tags(preserve_scroll=True)
+
+        self._run_async("查询分支可达 Tag / Checking reachable tags",
+                        lambda: self.backend.reachable_tags(sha, query), loaded,
+                        on_error=failed, read_only=True, association=True, update_status=False,
+                        refresh_activity=False)
+        if not self.busy:
+            # The shared worker refused the request; keep the branch queued.
+            self._reachable_inflight.discard(sha)
+            self._reachable_pending.insert(0, sha)
+
     def _render_branch_tags(self, *, preserve_scroll=False):
         position = self.tag_list.yview()[0] if preserve_scroll else 0.0
         self.tag_list.delete("all")
@@ -2404,6 +2472,10 @@ class DesktopApp(tk.Tk):
                         related_by_branch.setdefault(name, []).extend(tags)
         exact = []
         related = []
+        pending = {}
+        skipped = 0
+        check_tips = bool((self.tags_fresh or self._online_tag_available or self._tag_sync_blocked)
+                          and not self._tag_preview_failed and (not use_history or self._online_tag_available))
         workflow_files = self._tag_workflow_files()
         for branch in self.branch_tag_data:
             name = branch.get("name", "")
@@ -2414,7 +2486,19 @@ class DesktopApp(tk.Tk):
                         if tag_query in tag["name"].casefold()]
             tags = sorted(tip_tags + related_by_branch.get(name, []), key=self._tag_time_key)
             special_branch = (name == "env-d1" or name in POM_TAG_BRANCHES) and allows_tag_creation(workflow_files, name)
-            if not tags and (tag_query or ((not branch_query or self._tag_branch_default_active) and not special_branch)):
+            reachable = self._reachable_by_tip.get(branch_sha)
+            if (check_tips and branch_sha and reachable is None and
+                    (effective_branch_query or special_branch or
+                     (self._online_tag_available and self._matches_branch_filter(name, branch_query)))):
+                # The cap counts every distinct branch head of this scope,
+                # including the lookups that are already running.
+                counted = set(pending) | set(self._reachable_by_tip) | set(self._reachable_inflight)
+                if len(counted) < REACHABLE_TAG_LIMIT:
+                    pending[branch_sha] = None
+                else:
+                    skipped += 1
+            if not tags and not (reachable and reachable.get("names")) and (
+                    tag_query or ((not branch_query or self._tag_branch_default_active) and not special_branch)):
                 continue
             shown_tags = tags[:5]
             if tag_query and tip_tags and not any(tag in shown_tags for tag in tip_tags):
@@ -2422,6 +2506,7 @@ class DesktopApp(tk.Tk):
             latest = tags[0].get("created_epoch") if tags else None
             entry = branch, shown_tags, bool(tip_tags), -(latest or 0)
             (exact if tip_tags or not tag_query else related).append(entry)
+        self._reachable_pending = list(pending)
         order = lambda item: (item[3], item[0]["name"].casefold(), item[0]["name"])
         visible = sorted(exact, key=order) + sorted(related, key=order)
         rendered = 0
@@ -2435,10 +2520,40 @@ class DesktopApp(tk.Tk):
             computing = (history_pending and branch_sha and branch_sha in matching_targets
                          and branch_sha not in self._tag_history)
             tag_names_joined = ", ".join(tag["name"] for tag in shown_tags)
+            reachable = self._reachable_by_tip.get(branch_sha)
             if computing:
+                # An explicit association lookup is still running: the exact Tag
+                # is not a confirmed reachable-history result yet (TAG-12). The
+                # per-branch lookup is an overlay and never hides this state.
                 tag_names = TAG_COMPUTING
+            elif reachable and reachable.get("names"):
+                tag_names = ", ".join(reachable["names"])
+                if reachable.get("local"):
+                    tag_names += "（本地缓存 / Local cache）"
+                if reachable.get("shallow"):
+                    tag_names += "（浅克隆 / Shallow history）"
+            elif reachable and "error" in reachable:
+                tag_names = (tag_names_joined or "历史查询失败 / History unavailable") + ": " + reachable["error"]
             elif tag_names_joined:
                 tag_names = tag_names_joined
+            elif branch_sha in pending:
+                tag_names = TAG_COMPUTING
+            elif reachable and reachable.get("shallow"):
+                tag_names = "浅克隆历史中未找到 / No match in shallow history"
+            elif reachable:
+                tag_names = ("本地未找到可达 Tag / No local reachable tags" if reachable.get("local") else
+                             "无可达 Tag / No reachable tags")
+            elif self._tag_preview_checking:
+                tag_names = "正在复核本地缓存 / Checking local cache"
+            elif self._tag_preview_failed:
+                tag_names = "本地复核失败，请刷新 / Cache check failed; refresh"
+            elif (use_history and self._tag_snapshot and not history_pending and not self._tag_limited
+                  and self._tag_cache_state == "readable" and all(
+                      self._tag_history.get(sha, {}).get("status") == "complete"
+                      and not self._tag_history[sha].get("truncated") for sha in matching_targets)):
+                tag_names = "无可达 Tag / No reachable tags"
+            elif skipped:
+                tag_names = "分支过多，未查询 / Too many branches; not checked"
             else:
                 tag_names = "— 未知是否有可达 Tag / Reachable tags unknown —"
             relation = ("分支头匹配 / Fetched tip match" if tag_query and tip_match else
@@ -2474,18 +2589,28 @@ class DesktopApp(tk.Tk):
             coverage = "正在复核；仅显示上次观察 / Checking local refs; last observed view"
         elif self._tag_preview_failed:
             coverage = "本地复核不可用；仅显示上次观察 / Local revalidation unavailable; last observed view"
-        elif self._pending_tag_history or self._tag_history_after_id:
+        elif self._pending_tag_history or self._tag_history_after_id or pending:
             coverage = "正在查询可达历史 / Looking up reachable history"
+        elif any("error" in result for result in self._reachable_by_tip.values()):
+            coverage = "部分分支历史查询失败 / Some branch history checks failed"
+        elif skipped:
+            coverage = "部分分支未查询，请缩小筛选范围 / Some branches not checked; narrow the filter"
+        elif self._reachable_by_tip:
+            coverage = "按分支查询可达历史 / Reachability checked per branch"
         elif incomplete:
             coverage = "关联部分不可用或受限 / Associations partial, unavailable or limited"
         elif missing or not self._tag_snapshot:
             coverage = "仅精确匹配，历史未覆盖 / Exact only; history not covered"
         else:
             coverage = "已覆盖当前范围 / Current scope covered"
+        # A branch head that was checked for reachable Tags keeps its own
+        # confirmed result; rows without a lookup keep the historical wording.
+        checked = set(self._reachable_by_tip) | set(pending)
         if (not self._tag_preview_checking and not self._tag_preview_failed and
-                not missing and not incomplete and self._tag_snapshot):
+                not missing and not incomplete and self._tag_snapshot and not skipped):
             for row in self.tag_rows.values():
-                if not row["branch"].get("sha"):
+                branch_sha = (row["branch"].get("sha") or "").casefold()
+                if not branch_sha or branch_sha in checked:
                     continue
                 if row["tags"].startswith("— 未知"):
                     row["tags"] = "— 无 Tag / no tags —"
@@ -2507,9 +2632,6 @@ class DesktopApp(tk.Tk):
             "关联不代表创建来源 / Associations do not prove tag origin"))))
 
     def _tag_list_click(self, event):
-        if (self.busy or self._tag_preview_checking or self._tag_preview_failed or not self.repo_info
-                or not self.remote_fresh or not self.tags_fresh):
-            return
         x = self.tag_list.canvasx(event.x)
         y = self.tag_list.canvasy(event.y)
         for row in self.tag_rows.values():
@@ -2517,13 +2639,59 @@ class DesktopApp(tk.Tk):
                 self.confirm_create_tag(row["branch"])
                 return "break"
 
+    def _resume_tag_request(self):
+        if self.busy or self._tag_preview_checking or not self._pending_tag_branch:
+            return
+        branch, self._pending_tag_branch = self._pending_tag_branch, None
+        if not self.repo_info or not self._tag_tab_is_selected():
+            return
+        for row in self.tag_rows.values():
+            if row["tag_action"] and row["branch"]["name"] == branch:
+                self.confirm_create_tag(row["branch"])
+                return
+        self.status.set("分支已不在当前列表，请重新选择 / Branch no longer listed; select again")
+
     def confirm_create_tag(self, branch_info):
         branch = branch_info.get("name", "")
+        if self._tag_dialog is not None and self._tag_dialog.winfo_exists():
+            self._tag_dialog.lift()
+            return
+        if self._verifying_tag_branch:
+            self.status.set(f"正在核对 origin/{self._verifying_tag_branch} / Verifying branch on GitHub")
+            return
+        if self.busy or self._tag_preview_checking:
+            self._pending_tag_branch = branch
+            self.status.set(f"后台任务结束后将核对 origin/{branch}，无需重复点击 / Tag review queued")
+            return
+        self._pending_tag_branch = None
+        if self._online_tag_available and self.repo_info and branch:
+            self._verifying_tag_branch = branch
+
+            def verified(tip):
+                if self._verifying_tag_branch != branch:
+                    return
+                self._verifying_tag_branch = None
+                self.status.set("已核对 GitHub 分支，请确认提交 / GitHub branch verified; review the commit")
+                self._show_tag_dialog(branch, tip["sha"], online=True)
+
+            def failed(error):
+                if self._verifying_tag_branch != branch:
+                    return
+                self._verifying_tag_branch = None
+                self.status.set(error.message)
+                messagebox.showerror("无法核对 GitHub 分支 / Cannot verify branch", error.message, parent=self)
+
+            self._run_async("正在核对 GitHub 分支和工作流… / Verifying GitHub branch and workflow…",
+                            lambda: self.backend.prepare_online_tag(branch), verified, on_error=failed)
+            return
         target_sha = self.remote_branch_shas.get(branch)
-        if (self.busy or self._tag_preview_checking or self._tag_preview_failed or not self.repo_info
+        if (self._tag_preview_failed or not self.repo_info
                 or not self.remote_fresh or not self.tags_fresh or not branch or not target_sha):
             self.tag_result.configure(text="请先 Fetch 并选择有效远程分支 / Fetch and select a valid remote branch first")
             return
+        self._show_tag_dialog(branch, target_sha, online=False)
+
+    def _show_tag_dialog(self, branch, target_sha, *, online):
         workflow_files = self._tag_workflow_files()
         if not allows_tag_creation(workflow_files, branch):
             self.tag_result.configure(text="该分支没有唯一支持的 Workflow / No unique supported workflow for this branch")
@@ -2531,7 +2699,8 @@ class DesktopApp(tk.Tk):
         tag_name = tk.StringVar()
         dialog = tk.Toplevel(self)
         self._tag_dialog = dialog
-        dialog.title("创建远端 Tag / Create remote tag")
+        dialog.title("创建远端 Tag（GitHub 在线核对）/ Create tag (online)" if online else
+                     "创建远端 Tag / Create remote tag")
         dialog.transient(self)
         dialog.geometry("600x280")
         frame = ttk.Frame(dialog, padding=12)
@@ -2553,7 +2722,7 @@ class DesktopApp(tk.Tk):
                                    state="disabled", style="Accent.TButton")
         create_button.pack(side="right", padx=4)
         pom_suggestion = uses_pom_tag_suggestion(workflow_files, branch)
-        refresh_suggestion = branch == "env-d1"
+        refresh_suggestion = branch == "env-d1" and not online
         configured_rule = branch in self.tag_suggestion_branches
         # A deploy-only repository offers the built-in increment rule for every
         # branch, so the dialog must wait for that suggestion as well.
@@ -2564,7 +2733,11 @@ class DesktopApp(tk.Tk):
         generation = self._connection_generation
 
         def current_target():
-            return (generation == self._connection_generation and self.remote_fresh and self.tags_fresh
+            if generation != self._connection_generation:
+                return False
+            if online:
+                return self._online_tag_available
+            return (self.remote_fresh and self.tags_fresh
                     and not self._tag_preview_checking and not self._tag_preview_failed
                     and self.remote_branch_shas.get(branch) == target_sha)
 
@@ -3501,6 +3674,9 @@ class DesktopApp(tk.Tk):
     def _clear_repository_state(self, *, keep_path=False):
         self._connection_generation += 1
         dialog, self._tag_dialog = self._tag_dialog, None
+        self._pending_tag_branch = None
+        self._verifying_tag_branch = None
+        self._reachable_inflight.clear()
         if dialog is not None and dialog.winfo_exists():
             dialog.destroy()
         self._pending_repository_intent = None
@@ -3522,6 +3698,7 @@ class DesktopApp(tk.Tk):
         self.tags_fresh = False
         self.tag_load_pending = False
         self._tag_sync_blocked = False
+        self._online_tag_available = False
         self._tag_preview_failed = False
         self._tag_cache_state = "missing"
         self._tag_limited = False
@@ -3906,6 +4083,7 @@ class DesktopApp(tk.Tk):
             self._load_commit_detail(sha)
         if (not self.busy and self.tag_load_pending and self._tag_tab_is_selected()):
             self.load_branch_tags()
+        self._resume_tag_request()
         if not self.busy:
             self._maybe_start_tag_workflow_lookup()
         if (not self.busy and self.workflow_load_pending
@@ -3921,8 +4099,10 @@ class DesktopApp(tk.Tk):
             self._save_branch_selection()
         if not self.busy:
             self._load_tag_preview()
-        if not self.busy:
+        if not self.busy and not (self._tag_dialog is not None and self._tag_dialog.winfo_exists()):
             self._load_next_tag_history()
+            if not self.busy:
+                self._load_reachable_tags()
         if not self.busy:
             self._load_workflow_detail()
         try:

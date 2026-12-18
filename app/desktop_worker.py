@@ -37,6 +37,8 @@ def dispatch(backend, request):
         return backend.fetch_remote(include_tags=_bool_field(request, "include_tags"))
     if action == "list_branch_tags":
         return backend.list_branch_tags(sync=_bool_field(request, "sync", True))
+    if action == "reachable_tags":
+        return backend.reachable_tags(request.get("sha"), request.get("query", ""))
     if action == "tag_branch_associations":
         scope = set(request) - {"action", "sha"}
         if scope not in ({"snapshot"}, {"run_id", "attempt"}) or any(request[key] is None for key in scope):
@@ -53,6 +55,8 @@ def dispatch(backend, request):
         return backend.workflow_run_approvals(request.get("run_id"))
     if action == "workflow_run_jobs":
         return backend.workflow_run_jobs(request.get("run_id"))
+    if action == "prepare_online_tag":
+        return backend.prepare_online_tag(request.get("branch", ""))
     if action == "suggest_tag_name":
         return backend.suggest_tag_name(request.get("branch", ""))
     if action == "create_remote_tag":
