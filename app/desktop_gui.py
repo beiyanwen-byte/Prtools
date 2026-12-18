@@ -48,6 +48,28 @@ WORKFLOW_JOB_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
+TAG_WORKFLOW_LOOKUP_PENDING = "正在查找 GitHub Workflow 运行… / Looking up GitHub Workflow run…"
+TAG_WORKFLOW_LINK_TEXT = "在 GitHub 查看 Workflow 运行 #{number} / Open workflow run on GitHub #{number}"
+TAG_WORKFLOW_NOT_FOUND = (
+    "Tag 已创建成功；GitHub Workflow 运行尚未出现（not yet），可稍后手动重新查找 / "
+    "Tag created successfully; the GitHub Workflow run is not yet available; "
+    "look it up again manually later"
+)
+TAG_WORKFLOW_LOOKUP_FAILED = (
+    "Tag 已创建成功；GitHub Workflow 运行链接暂不可用（查找失败） / "
+    "Tag created successfully; the GitHub Workflow run link is temporarily unavailable (lookup failed)"
+)
+TAG_WORKFLOW_LOOKUP_STALE = (
+    "Tag 已创建成功；GitHub Workflow 运行链接暂不可用（Tag 数据已变化，请重新查找） / "
+    "Tag created successfully; the GitHub Workflow run link is temporarily unavailable "
+    "(Tag data changed; look it up again)"
+)
+TAG_WORKFLOW_RETRY_LABEL = "重新查找 Workflow 运行 / Look up workflow run again"
+SAFE_SESSION_LOST_MESSAGES = {
+    "repository_changed": "仓库已切换，请重新连接 / Repository changed; reconnect to continue",
+    "github_auth_failed": "GitHub 认证已失效，请重新连接 / GitHub authentication expired; reconnect to continue",
+    "github_auth_required": "需要 GitHub 认证，请重新连接 / GitHub authentication required; reconnect to continue",
+}
 
 
 class DesktopApp(tk.Tk):
@@ -82,6 +104,14 @@ class DesktopApp(tk.Tk):
         self._tag_limited = False
         self._tag_freshness_notice = ""
         self._tag_operation_notice = ""
+        self._tag_workflow_lookup_generation = 0
+        self._tag_workflow_lookup_context = None
+        self._tag_workflow_lookup_state = "idle"
+        self._tag_workflow_lookup_pending = False
+        self._tag_workflow_after_load = None
+        self._tag_workflow_link_run_id = None
+        self._tag_workflow_link_run_number = None
+        self._tag_workflow_message = ""
         self._tag_names = []
         self._tag_exact_by_sha = {}
         self._tag_history = {}
@@ -328,8 +358,21 @@ class DesktopApp(tk.Tk):
         self.tag_list.bind("<Button-5>", lambda _event: self.tag_list.yview_scroll(3, "units"))
         self.tag_result = ttk.Label(tags_tab, text="", wraplength=800)
         self.tag_result.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        self.tag_workflow_link_frame = ttk.Frame(tags_tab)
+        self.tag_workflow_link_frame.grid(row=3, column=0, sticky="ew")
+        self.tag_workflow_link_frame.columnconfigure(0, weight=1)
+        self.tag_workflow_link = ttk.Label(self.tag_workflow_link_frame, text="", foreground="#0969da",
+                                           cursor="hand2", wraplength=800)
+        self.tag_workflow_link.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.tag_workflow_link.bind("<Button-1>", self._open_tag_workflow_run)
+        self.tag_workflow_hint = ttk.Label(self.tag_workflow_link_frame, text="", wraplength=800)
+        self.tag_workflow_hint.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        self.tag_workflow_retry_button = ttk.Button(self.tag_workflow_link_frame, text=TAG_WORKFLOW_RETRY_LABEL,
+                                                    command=self._retry_tag_workflow_lookup, state="disabled")
+        self.tag_workflow_retry_button.grid(row=1, column=1, sticky="e", pady=(2, 0))
+        self.tag_workflow_link_frame.grid_remove()
         self.tag_candidate_frame = ttk.Frame(tags_tab)
-        self.tag_candidate_frame.grid(row=3, column=0, sticky="ew")
+        self.tag_candidate_frame.grid(row=4, column=0, sticky="ew")
         self.tag_candidate_frame.columnconfigure(0, weight=1)
         self.tag_candidates = tk.Listbox(self.tag_candidate_frame, height=3, exportselection=False)
         self.tag_candidates.grid(row=0, column=0, sticky="ew")
@@ -984,6 +1027,7 @@ class DesktopApp(tk.Tk):
         self._tag_sync_blocked = False
         self._tag_preview_failed = False
         self._tag_operation_notice = ""
+        self._clear_tag_workflow_link()
         self._invalidate_tag_associations()
         self._invalidate_selection()
         if combined:
@@ -1088,16 +1132,33 @@ class DesktopApp(tk.Tk):
         if initial and self.notebook.select() == str(self.workflow_tab):
             self._queue_workflow_load()
 
-    def load_branch_tags(self, *, update_status=True):
+    def load_branch_tags(self, *, update_status=True, after_load=None):
+        if after_load is not None:
+            self._tag_workflow_after_load = after_load
+        continued = False
+
+        def finish():
+            nonlocal continued
+            if continued:
+                return
+            continued = True
+            pending, self._tag_workflow_after_load = self._tag_workflow_after_load, None
+            if pending is not None:
+                pending()
+
         if not self.repo_info:
             self.tag_result.configure(text="先连接本地仓库 / Connect a local repository first")
+            finish()
             return
         if self.tags_fresh or self._tag_sync_blocked:
             self.tag_load_pending = False
+            finish()
             return
         if not self.remote_fresh:
+            finish()
             return
         if self.busy:
+            # The queued refresh consumes the continuation once it completes.
             self.tag_load_pending = True
             return
         self.tag_load_pending = False
@@ -1109,10 +1170,15 @@ class DesktopApp(tk.Tk):
             self._branch_tags_loaded(result)
             if not self.tags_fresh and not self._tag_sync_blocked:
                 self._branch_tags_failed(DesktopBackendError("tag_sync_failed", "Tags could not be verified; refresh again."))
+            finish()
+
+        def failed(error):
+            self._branch_tags_failed(error)
+            finish()
 
         self._run_async("同步远程 Tags… / Synchronizing remote tags…",
                         lambda: self.backend.list_branch_tags(sync=True), loaded,
-                        on_error=self._branch_tags_failed, update_status=update_status, read_only=True)
+                        on_error=failed, update_status=update_status, read_only=True)
 
     def _branch_tags_failed(self, error):
         if error.code in ("fetch_required", "branch_unverified", "repository_changed"):
@@ -2420,6 +2486,7 @@ class DesktopApp(tk.Tk):
             if not name or pending["suggestion"] or not current_target() or self.busy:
                 return
             dialog.destroy()
+            self._clear_tag_workflow_link()
             self._run_async(
                 "检查远端 Tag 重名并创建… / Checking for a remote tag name conflict…",
                 lambda: self.backend.create_remote_tag(branch, name, expected_sha=target_sha, confirmed=True),
@@ -2514,9 +2581,231 @@ class DesktopApp(tk.Tk):
                                       "Remote tag created at the selected branch tip")
         self._render_branch_tags(preserve_scroll=True)
         self._update_controls()
-        self.load_branch_tags()
+        context = self._new_tag_workflow_context(result)
+        self.load_branch_tags(after_load=self._queue_tag_workflow_lookup if context is not None else None)
+
+    def _new_tag_workflow_context(self, result):
+        tag = result.get("tag") if isinstance(result, dict) else None
+        sha = result.get("sha") if isinstance(result, dict) else None
+        branch = result.get("branch") if isinstance(result, dict) else None
+        repository = self.repo_info.get("repository") if isinstance(self.repo_info, dict) else None
+        if not (isinstance(tag, str) and tag.strip() and isinstance(sha, str) and sha.strip()
+                and isinstance(repository, str) and repository.strip()):
+            self._clear_tag_workflow_link()
+            return None
+        self._tag_workflow_lookup_generation += 1
+        self._tag_workflow_lookup_context = {
+            "token": self._tag_workflow_lookup_generation,
+            "tag": tag,
+            "sha": sha.lower(),
+            "branch": branch if isinstance(branch, str) else "",
+            "repository": repository,
+            "connection_generation": self._connection_generation,
+            "workflow_name": "",
+        }
+        self._tag_workflow_lookup_state = "waiting_for_tags"
+        self._tag_workflow_lookup_pending = False
+        self._tag_workflow_link_run_id = None
+        self._tag_workflow_link_run_number = None
+        self._tag_workflow_message = ""
+        self._render_tag_workflow_link_surface()
+        return self._tag_workflow_lookup_context
+
+    def _tag_workflow_context_current(self, context):
+        return bool(
+            context
+            and isinstance(context, dict)
+            and self._tag_workflow_lookup_context is context
+            and context.get("token") == self._tag_workflow_lookup_generation
+            and context.get("connection_generation") == self._connection_generation
+            and isinstance(self.repo_info, dict)
+            and self.repo_info.get("repository") == context.get("repository")
+        )
+
+    def _clear_tag_workflow_link(self):
+        self._tag_workflow_lookup_generation += 1
+        self._tag_workflow_lookup_context = None
+        self._tag_workflow_lookup_state = "idle"
+        self._tag_workflow_lookup_pending = False
+        self._tag_workflow_after_load = None
+        self._tag_workflow_link_run_id = None
+        self._tag_workflow_link_run_number = None
+        self._tag_workflow_message = ""
+        self.tag_workflow_link.configure(text="")
+        self.tag_workflow_hint.configure(text="")
+        self.tag_workflow_link_frame.grid_remove()
+
+    def _render_tag_workflow_link_surface(self):
+        state = self._tag_workflow_lookup_state
+        if state in ("idle", "waiting_for_tags"):
+            self.tag_workflow_link_frame.grid_remove()
+            return
+        self.tag_workflow_link_frame.grid()
+        if state == "found" and self._tag_workflow_link_run_id is not None:
+            self.tag_workflow_link.configure(
+                text=TAG_WORKFLOW_LINK_TEXT.format(number=self._tag_workflow_link_run_number))
+            self.tag_workflow_link.grid()
+            self.tag_workflow_hint.configure(text="")
+            self.tag_workflow_hint.grid_remove()
+            self.tag_workflow_retry_button.grid_remove()
+            return
+        self.tag_workflow_link.configure(text="")
+        self.tag_workflow_link.grid_remove()
+        self.tag_workflow_hint.configure(text=self._tag_workflow_message)
+        self.tag_workflow_hint.grid()
+        self.tag_workflow_retry_button.configure(
+            state="normal" if state in ("not_found", "failed") else "disabled")
+        self.tag_workflow_retry_button.grid()
+
+    def _queue_tag_workflow_lookup(self):
+        self._tag_workflow_lookup_pending = True
+        self._maybe_start_tag_workflow_lookup()
+
+    def _maybe_start_tag_workflow_lookup(self):
+        if not self._tag_workflow_lookup_pending or self.busy:
+            return
+        context = self._tag_workflow_lookup_context
+        if not self._tag_workflow_context_current(context):
+            self._tag_workflow_lookup_pending = False
+            return
+        self._tag_workflow_lookup_pending = False
+        self._start_tag_workflow_lookup(context)
+
+    def _start_tag_workflow_lookup(self, context):
+        if not self._tag_workflow_context_current(context):
+            return
+        if self.busy:
+            self._tag_workflow_lookup_pending = True
+            return
+        workflow_name = self.workflow_name.get().strip()
+        if not workflow_name:
+            files = self._tag_workflow_files()
+            if len(files) != 1:
+                self._tag_workflow_lookup_failed(
+                    DesktopBackendError("workflow_unavailable", "No unique supported workflow."), context)
+                return
+            workflow_name = files[0]
+        context["workflow_name"] = workflow_name
+        context["workflow_stale_snapshot"] = self._workflow_stale
+        context["workflow_has_more_snapshot"] = self.workflow_has_more
+        self._tag_workflow_lookup_state = "pending"
+        self._tag_workflow_message = TAG_WORKFLOW_LOOKUP_PENDING
+        self._render_tag_workflow_link_surface()
+        self._update_controls()
+
+        def operation():
+            try:
+                return self.backend.list_workflow_tag_runs(
+                    reset=True, workflow_name=workflow_name, revalidate_tags=True)
+            except DesktopBackendError as error:
+                safe_message = SAFE_SESSION_LOST_MESSAGES.get(error.code)
+                if safe_message:
+                    raise DesktopBackendError(error.code, safe_message) from None
+                raise
+
+        self._run_async(
+            "查找 Tag 对应的 Workflow 运行… / Looking up the Tag workflow run…",
+            operation,
+            lambda result: self._tag_workflow_lookup_loaded(result, context),
+            on_error=lambda error: self._tag_workflow_lookup_failed(error, context),
+            read_only=True, association=True, refresh_activity=False)
+
+    def _tag_workflow_lookup_loaded(self, result, context):
+        if not self._tag_workflow_context_current(context):
+            return
+        if not isinstance(result, dict) or not isinstance(result.get("runs"), list):
+            self._tag_workflow_lookup_failed(
+                DesktopBackendError("workflow_invalid", "Invalid workflow data returned by backend."), context)
+            return
+        matched = None
+        for row in result["runs"]:
+            if not isinstance(row, dict):
+                continue
+            ref = row.get("ref")
+            if not isinstance(ref, str) or ref != context["tag"]:
+                continue
+            sha = row.get("sha")
+            if not isinstance(sha, str) or not sha:
+                self._tag_workflow_lookup_failed(
+                    DesktopBackendError("workflow_invalid", "Invalid workflow run data returned by backend."), context)
+                return
+            if sha.lower() != context["sha"]:
+                continue
+            run_id = row.get("id")
+            run_number = row.get("run_number")
+            if (type(run_id) is not int or run_id <= 0
+                    or type(run_number) is not int or run_number <= 0):
+                self._tag_workflow_lookup_failed(
+                    DesktopBackendError("workflow_invalid", "Invalid workflow run data returned by backend."), context)
+                return
+            matched = {"id": run_id, "run_number": run_number}
+            break
+        if matched is None:
+            self._tag_workflow_lookup_state = "not_found"
+            self._tag_workflow_message = TAG_WORKFLOW_NOT_FOUND
+        else:
+            self._tag_workflow_link_run_id = matched["id"]
+            self._tag_workflow_link_run_number = matched["run_number"]
+            self._tag_workflow_lookup_state = "found"
+            self._tag_workflow_message = ""
+        self._restore_workflow_view_snapshot(context)
+        self._render_tag_workflow_link_surface()
+        self._update_controls()
+
+    def _tag_workflow_lookup_failed(self, error, context):
+        if context is not None and not self._tag_workflow_context_current(context):
+            return
+        self._tag_workflow_lookup_state = "failed"
+        self._tag_workflow_link_run_id = None
+        self._tag_workflow_link_run_number = None
+        self._tag_workflow_message = (TAG_WORKFLOW_LOOKUP_STALE if error.code == "workflow_stale"
+                                      else TAG_WORKFLOW_LOOKUP_FAILED)
+        if context is not None:
+            self._restore_workflow_view_snapshot(context)
+        self._render_tag_workflow_link_surface()
+        self._update_controls()
+
+    def _restore_workflow_view_snapshot(self, context):
+        # The lookup itself never renders Workflow rows, so the Workflow tab keeps
+        # its own freshness view. Restoring the snapshot is a guard for the case
+        # where the backend rebuilt its workflow state behind the GUI.
+        if not isinstance(context, dict) or context.get("token") != self._tag_workflow_lookup_generation:
+            return
+        self._workflow_stale = bool(context.get("workflow_stale_snapshot"))
+        self.workflow_has_more = bool(context.get("workflow_has_more_snapshot"))
+
+    def _retry_tag_workflow_lookup(self):
+        context = self._tag_workflow_lookup_context
+        if context is None or self._tag_workflow_lookup_state not in ("not_found", "failed"):
+            return
+        if self.busy:
+            return
+        self._start_tag_workflow_lookup(context)
+
+    @staticmethod
+    def _valid_repository_identifier(repository):
+        if not isinstance(repository, str):
+            return False
+        owner, separator, name = repository.partition("/")
+        return bool(
+            separator == "/"
+            and "/" not in name
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,39}", owner)
+            and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name)
+            and name not in (".", "..")
+        )
+
+    def _open_tag_workflow_run(self, _event=None):
+        run_id = self._tag_workflow_link_run_id
+        if type(run_id) is not int or run_id <= 0:
+            return
+        repository = self.repo_info.get("repository") if isinstance(self.repo_info, dict) else None
+        if not self._valid_repository_identifier(repository):
+            return
+        webbrowser.open(f"https://github.com/{repository}/actions/runs/{run_id}")
 
     def _tag_create_failed(self, error):
+        self._clear_tag_workflow_link()
         if error.code in ("branch_changed", "branch_unverified"):
             self._local_refs_changed()
             self._mark_workflow_stale()
@@ -3146,6 +3435,7 @@ class DesktopApp(tk.Tk):
         self._tag_limited = False
         self._tag_freshness_notice = ""
         self._tag_operation_notice = ""
+        self._clear_tag_workflow_link()
         self._tag_names = []
         self._tag_exact_by_sha.clear()
         self._tag_history.clear()
@@ -3427,6 +3717,9 @@ class DesktopApp(tk.Tk):
         self.tag_search_entry.configure(state=tag_search_state)
         self.tag_related_checkbox.configure(
             state="normal" if tag_search_state == "normal" and self._tag_snapshot and self._tag_names else "disabled")
+        self.tag_workflow_retry_button.configure(
+            state="normal" if self.repo_info and not self.busy
+            and self._tag_workflow_lookup_state in ("not_found", "failed") else "disabled")
         workflow_ready = bool(self.repo_info and not self.busy)
         workflow_retry = self._workflow_needs_retry()
         self.workflow_refresh_button.configure(
@@ -3521,6 +3814,8 @@ class DesktopApp(tk.Tk):
             self._load_commit_detail(sha)
         if (not self.busy and self.tag_load_pending and self._tag_tab_is_selected()):
             self.load_branch_tags()
+        if not self.busy:
+            self._maybe_start_tag_workflow_lookup()
         if (not self.busy and self.workflow_load_pending
                 and self.notebook.select() == str(self.workflow_tab)):
             explicit = self._workflow_revalidate_pending
