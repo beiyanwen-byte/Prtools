@@ -13,9 +13,7 @@ import re
 import stat
 import subprocess
 import tempfile
-import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -1503,25 +1501,9 @@ class DesktopBackend:
             state["seen"].add(tag)
             candidates.append(run)
 
-        stop_jobs = threading.Event()
-        def load_details(run):
-            jobs, error = [], None
-            skipped = stop_jobs.is_set()
-            if not skipped:
-                try:
-                    jobs = api.workflow_run_jobs(self.repository, run["id"])
-                except github_api.APIError as caught:
-                    error = caught
-                    if caught.code in ("github_auth_failed", "github_rate_limit", "github_unavailable", "github_operation_timeout"):
-                        stop_jobs.set()
-            jobs_error = "Deployment jobs unavailable; refresh to retry." if error or skipped else ""
-            return ({**run, "tag": run["ref"], "jobs": jobs, "jobs_error": jobs_error}, error)
-
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            results = list(executor.map(load_details, candidates))
-        for _row, error in results:
-            if error and error.code == "github_auth_failed":
-                self._raise_api_error(error)
+        # Deployment jobs are read lazily per selected run (WF-11): the list
+        # stage only scans runs so a 20-run page does not fan out 20 job calls.
+        results = [({**run, "tag": run["ref"], "jobs": None, "jobs_error": ""}, None) for run in candidates]
         if preview_tags is not None:
             try:
                 unchanged = self._observe(require="tags")[1] == preview_tags
@@ -1562,6 +1544,25 @@ class DesktopBackend:
             self._raise_api_error(error)
         self._record("workflow/approvals", "ok", "Read environment review history for the selected run.")
         return result
+
+    def workflow_run_jobs(self, run_id):
+        """Read deployment jobs for one selected run on demand (WF-11, read-only)."""
+        if (type(run_id) is not int or run_id <= 0 or not self.workflow_state
+                or run_id not in self.workflow_state.get("run_ids", set())):
+            raise DesktopBackendError("workflow_unverified", "Select a run from the current workflow results.")
+        try:
+            self._observe(require="tags")
+        except DesktopBackendError as error:
+            if error.code != "git_refs_unavailable":
+                raise
+        if self._workflow_stale:
+            raise DesktopBackendError("workflow_stale", "Refresh Workflow before reading jobs for this run.")
+        try:
+            jobs = self._api().workflow_run_jobs(self.repository, run_id)
+        except github_api.APIError as error:
+            self._raise_api_error(error)
+        self._record("workflow/jobs", "ok", "Read deployment jobs for the selected run.")
+        return {"run_id": run_id, "jobs": jobs}
 
     def _pom_tag_suggestion(self, sha):
         message = "Could not read a valid project version from the selected branch's root pom.xml; enter a tag manually."

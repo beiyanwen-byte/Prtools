@@ -1390,7 +1390,7 @@ class DesktopApp(tk.Tk):
     @staticmethod
     def _workflow_job_groups(run):
         groups = {"success": [], "pending": [], "failed": [], "other": []}
-        for job in run.get("jobs", []):
+        for job in run.get("jobs") or []:
             state = job.get("state", "unknown")
             label = job.get("environment") or "环境未知: " + job.get("job_name", "")
             if state == "success":
@@ -1460,7 +1460,7 @@ class DesktopApp(tk.Tk):
         dynamic = {}
         reserved = {key for key, _ in WORKFLOW_ENVIRONMENTS}
         for row in self.workflow_rows:
-            if row.get("jobs_error"):
+            if row.get("jobs_error") or row.get("jobs") is None:
                 continue
             for job in row.get("jobs", []):
                 for name in self._workflow_job_environments(job):
@@ -1504,6 +1504,8 @@ class DesktopApp(tk.Tk):
         if row.get("jobs_error"):
             return None, None
         representative, latest = None, None
+        if row.get("jobs") is None:
+            return None, None
         for job in row.get("jobs", []):
             if not self._workflow_all_statuses and job.get("state") != "success":
                 continue
@@ -1558,7 +1560,12 @@ class DesktopApp(tk.Tk):
             state += " / " + row["conclusion"]
         markers = (("success", "✓"), ("pending", "◷"), ("failed", "✕"), ("other", "·"))
         counts = " · ".join(f"{marker}{len(groups[key])}" for key, marker in markers if groups[key])
-        unavailable = "读取失败 / unavailable" if row.get("jobs_error") else "—"
+        if row.get("jobs_error"):
+            unavailable = "读取失败 / unavailable"
+        elif row.get("jobs") is None:
+            unavailable = "—"
+        else:
+            unavailable = "—"
         return (state, counts or unavailable, self._workflow_local_time(row.get("created_at"))), bool(groups["failed"])
 
     def _project_workflow_rows(self, *, restore=None, default_preview=False):
@@ -1687,6 +1694,7 @@ class DesktopApp(tk.Tk):
             self._update_controls()
             return
 
+        self._authorize_workflow_jobs(row)
         self._clear_workflow_detail()
         self._add_workflow_detail_card("运行摘要与触发者 / Run summary & trigger actor", [
             f"Tag / ref: {row.get('tag') or '—'}",
@@ -1728,6 +1736,13 @@ class DesktopApp(tk.Tk):
         job_lines = []
         if row.get("jobs_error"):
             job_lines.append("部署 Job 未能读取 / Deployment jobs unavailable")
+        elif row.get("jobs") is None:
+            if row.get("jobs_loading"):
+                job_lines.append("正在读取部署 Job… / Loading deployment jobs…")
+            elif row.get("jobs_waiting"):
+                job_lines.append("等待读取部署 Job / Deployment jobs queued")
+            else:
+                job_lines.append("选择此行后读取部署 Job / Select this row to read deployment jobs")
         elif not row.get("jobs"):
             job_lines.append("没有检测到部署 Job（可能尚未运行或 Job 名称不同） / No deploy jobs detected (not run yet or job names differ)")
         else:
@@ -1956,6 +1971,83 @@ class DesktopApp(tk.Tk):
         if (not self._workflow_stale and row is not None and iid == selected
                 and row.get("approval_state", "not_loaded") == "not_loaded"):
             self._queue_workflow_approvals(row)
+
+    def _authorize_workflow_jobs(self, row):
+        # WF-11: deployment jobs load lazily for the selected run only. The
+        # Tk select event fires before the detail work; scheduling an after()
+        # here keeps this render path non-reentrant and safe to call from any
+        # selection (including programmatic selection_set).
+        if (not self._workflow_stale and row is not None
+                and row.get("jobs") is None and not row.get("jobs_error")
+                and not row.get("jobs_loading") and not row.get("jobs_waiting")
+                and not self.busy):
+            row["jobs_waiting"] = True
+            self.after_idle(lambda: self._start_workflow_jobs(row))
+
+    def _start_workflow_jobs(self, row):
+        row.pop("jobs_waiting", None)
+        if (self._workflow_stale or self.repo_info is None
+                or row.get("jobs") is not None or row.get("jobs_error")
+                or row.get("jobs_loading") or not any(item is row for item in self.workflow_rows)):
+            return
+        self._queue_workflow_jobs(row)
+
+    def _queue_workflow_jobs(self, row):
+        run_id = row.get("id")
+        if type(run_id) is not int or run_id <= 0 or not self.repo_info:
+            row["jobs_error"] = "Deployment jobs unavailable; refresh to retry."
+            self._workflow_selected()
+            return
+        if self.busy:
+            row["jobs_waiting"] = True
+            self._workflow_selected()
+            return
+        row.pop("jobs_waiting", None)
+        row["jobs_loading"] = True
+        repository = self.repo_info["repository"]
+        generation = self._workflow_generation
+
+        def still_current():
+            return (generation == self._workflow_generation and self.repo_info
+                    and self.repo_info.get("repository") == repository
+                    and any(item is row for item in self.workflow_rows))
+
+        def rerender_if_selected():
+            # The list column (job counts / unavailable marker) changes with
+            # the lazy jobs result too, so refresh the row projection first.
+            if not still_current():
+                return
+            self._project_workflow_rows()
+            if self._workflow_visible_selection()[1] is row:
+                self._workflow_selected()
+
+        def loaded(result):
+            row.pop("jobs_loading", None)
+            if not still_current():
+                return
+            jobs = result.get("jobs") if isinstance(result, dict) else None
+            if not isinstance(jobs, list):
+                row["jobs_error"] = "Deployment jobs unavailable; refresh to retry."
+            else:
+                row["jobs"] = jobs
+            row.pop("jobs_waiting", None)
+            rerender_if_selected()
+
+        def failed(error):
+            row.pop("jobs_loading", None)
+            row.pop("jobs_waiting", None)
+            if not still_current():
+                return
+            row["jobs_error"] = "Deployment jobs unavailable; refresh to retry."
+            if error.code == "workflow_stale":
+                self._invalidate_workflow_tag_dependencies()
+            else:
+                rerender_if_selected()
+
+        self._run_async("读取部署 Job… / Loading deployment jobs…",
+                        lambda: self.backend.workflow_run_jobs(run_id), loaded, on_error=failed,
+                        read_only=True, association=True, refresh_activity=False)
+        rerender_if_selected()
 
     def _queue_workflow_approvals(self, row):
         run_id = row.get("id")
@@ -3874,9 +3966,31 @@ class DesktopApp(tk.Tk):
         self.destroy()
 
 
+def _bring_to_front(app):
+    """Bring an existing window forward after another launch asked for it."""
+    try:
+        app.deiconify()
+        app.lift()
+        app.focus_force()
+    except tk.TclError:
+        pass
+
+
 def main():
-    DesktopApp().mainloop()
+    import single_instance
+
+    lock = single_instance.acquire()
+    if lock is None:
+        # Another instance is already running and was asked to come forward.
+        return 0
+    try:
+        app = DesktopApp()
+        lock.on_activate(lambda: app.after(0, lambda: _bring_to_front(app)))
+        app.mainloop()
+    finally:
+        lock.release()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

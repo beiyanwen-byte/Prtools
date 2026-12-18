@@ -51,6 +51,8 @@ def dispatch(backend, request):
                                               revalidate_tags=revalidate)
     if action == "workflow_run_approvals":
         return backend.workflow_run_approvals(request.get("run_id"))
+    if action == "workflow_run_jobs":
+        return backend.workflow_run_jobs(request.get("run_id"))
     if action == "suggest_tag_name":
         return backend.suggest_tag_name(request.get("branch", ""))
     if action == "create_remote_tag":

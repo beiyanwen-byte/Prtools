@@ -237,6 +237,9 @@ class DesktopBackendClient:
     def workflow_run_approvals(self, run_id):
         return self.call("workflow_run_approvals", run_id=run_id)
 
+    def workflow_run_jobs(self, run_id):
+        return self.call("workflow_run_jobs", run_id=run_id)
+
     def suggest_tag_name(self, branch):
         return self.call("suggest_tag_name", branch=branch)
 
