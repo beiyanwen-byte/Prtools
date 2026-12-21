@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -268,6 +269,8 @@ class DesktopBackend:
         self._session_token = None
         self._session_manual = False
         self._session_login = None
+        self._completed_jobs = {}
+        self._workflow_previews = {}
         self.login = None
         self.repository_info = None
         self.branches = []
@@ -291,6 +294,7 @@ class DesktopBackend:
         self._synced_tag_targets = None
         self._workflow_stale = False
         self._branch_display = {"branches": [], "cache_state": "unavailable"}
+        self._online_heads = None
         self._tag_display = None
         self._freeze_branches = self._freeze_tags = False
         self._context = None
@@ -351,6 +355,8 @@ class DesktopBackend:
         self._clear_repository()
 
     def sign_out(self):
+        self._completed_jobs.clear()
+        self._workflow_previews.clear()
         self._clear_repository()
         self._session_token = None
         self._session_manual = False
@@ -370,8 +376,10 @@ class DesktopBackend:
                 "origin_url": github_api.redact_text(unquote(remote))}
 
     def _verify_repository_credential(self, token, repository):
-        login = github_api.verify_identity(token)
-        metadata, _ = github_api._request(token, "GET", f"/repos/{repository}")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            account = executor.submit(github_api.verify_identity, token)
+            metadata, _ = github_api._request(token, "GET", f"/repos/{repository}")
+            login = account.result()
         return login, metadata
 
     def _connect_credential_error(self, error, source):
@@ -387,17 +395,26 @@ class DesktopBackend:
             message = str(error)
         return DesktopBackendError(error.code, message)
 
-    def connect_repository(self, path, *, token=None, expected_repository=None):
+    def connect_repository(self, path, *, token=None, expected_repository=None, auto_saved=False):
         self.release_repository()
-        description = self.describe_repository(path)
-        root = Path(description["root"])
-        repository = description["repository"]
+        try:
+            selected = Path(path).expanduser().resolve(strict=True)
+        except (TypeError, ValueError, OSError, RuntimeError):
+            raise DesktopBackendError("git_repository_invalid", "The selected folder is not available.") from None
+        if not path or not selected.is_dir():
+            raise DesktopBackendError("git_repository_invalid", "Select a local Git repository folder.")
+        checkout = self._checkout_identity(selected)
+        root = Path(checkout[0])
+        repository = _repository_from_remote(checkout[-1])[0]
         if expected_repository is not None and repository.casefold() != expected_repository.casefold():
             raise DesktopBackendError("repository_changed", "Repository origin changed; reconnect before using the saved token.")
         credential_url = f"https://github.com/{repository}.git"
-        checkout = self._checkout_identity(root)
-        if _repository_from_remote(checkout[-1])[0] != repository or checkout[0] != str(root):
-            raise DesktopBackendError("repository_changed", "Repository origin changed; reconnect.")
+        storage_warning = False
+        if auto_saved and token is None:
+            try:
+                token = repository_credentials.read(repository) or None
+            except repository_credentials.CredentialStorageError:
+                storage_warning = True
         try:
             current_branch = _git_output(root, "branch", "--show-current")
         except DesktopBackendError:
@@ -454,6 +471,9 @@ class DesktopBackend:
         # A reused session credential keeps the manual/helper origin of the
         # credential so the save action only appears for user-supplied PATs.
         self.manual_token = source == "manual" or (source == "session" and self._session_manual)
+        if token != self._session_token or login != self._session_login:
+            self._completed_jobs.clear()
+            self._workflow_previews.clear()
         self._session_token = token
         self._session_manual = self.manual_token
         self._session_login = login
@@ -467,7 +487,11 @@ class DesktopBackend:
         self._record("connect", "ok",
                      "Session credential reused; target repository access verified." if source == "session"
                      else "GitHub identity and selected repository verified.")
-        return {**self.repository_info, "login": login, "current_branch": current_branch}
+        info = {**self.repository_info, "login": login, "current_branch": current_branch,
+                "origin_url": github_api.redact_text(unquote(checkout[-1]))}
+        if storage_warning:
+            info["credential_read_warning"] = True
+        return info
 
     def connect_saved_repository(self, path, *, expected_repository=None):
         try:
@@ -522,8 +546,12 @@ class DesktopBackend:
         raise DesktopBackendError(error.code, str(error)) from None
 
     def _checkout_identity(self, path):
-        output = _git_output(path, "rev-parse", "--path-format=absolute", "--show-toplevel",
-                             "--absolute-git-dir", "--git-common-dir", "--git-path", "objects")
+        if not path:
+            raise DesktopBackendError("git_repository_invalid", "Select a local Git repository.")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            origin = executor.submit(_git_output, path, "remote", "get-url", "origin")
+            output = _git_output(path, "rev-parse", "--path-format=absolute", "--show-toplevel",
+                                 "--absolute-git-dir", "--git-common-dir", "--git-path", "objects")
         paths = output.split("\n")
         if len(paths) != 4 or not all(Path(value).is_absolute() for value in paths):
             raise _ref_error()
@@ -532,7 +560,7 @@ class DesktopBackend:
             identity = tuple((stat.st_dev, stat.st_ino) for stat in (Path(p).stat() for p in resolved[:3]))
         except (OSError, RuntimeError):
             raise _ref_error() from None
-        return (*resolved, identity, _git_output(path, "remote", "get-url", "origin"))
+        return (*resolved, identity, origin.result())
 
     def _check_checkout(self):
         if not self._checkout or not self.token or not self.login:
@@ -689,8 +717,8 @@ class DesktopBackend:
         return files
 
     def load_branches(self):
-        self._check_checkout()
         if self._freeze_branches:
+            self._check_checkout()
             return self._branch_display
         try:
             heads, _tags = self._observe(require="branches")
@@ -703,6 +731,10 @@ class DesktopBackend:
         state = "partial" if len(rows) != len(prefix) else ("readable" if rows or self.fetched else "missing")
         files = self._workflow_files(self._direct(heads, _HEADS))
         self._branch_display = {"branches": prefix, "cache_state": state, "workflow_files": files}
+        if len(files) == 1:
+            preview = self._workflow_previews.get((self.repository, files[0]))
+            if preview and _response_fits({**self._branch_display, "preview": preview}):
+                return {**self._branch_display, "preview": preview}
         return self._branch_display
 
     def _object_types(self, expressions):
@@ -1076,6 +1108,7 @@ class DesktopBackend:
         files = self._workflow_files(new)
         self._branch_display = {"branches": prefix, "cache_state": "readable" if len(prefix) == len(new) else "partial",
                                 "workflow_files": files}
+        self._online_heads = None
         self._verified_heads = after[0]
         self.fetched = True
         self._freeze_branches = False
@@ -1269,11 +1302,12 @@ class DesktopBackend:
 
     def reachable_tags(self, sha, query):
         self._check_checkout()
+        display = self._tag_display or self._branch_display
         if (not isinstance(sha, str) or not _SHA.fullmatch(sha) or not isinstance(query, str)
-                or not self._tag_display or not any(row["sha"] == sha for row in self._tag_display["branches"])):
+                or not any(row["sha"] == sha for row in display["branches"])):
             raise DesktopBackendError("branch_changed", "Refresh the branch list before checking history.")
         # The result belongs to the branch list that supplied this SHA.
-        snapshot = self._tag_display.get("snapshot")
+        snapshot = display.get("snapshot")
         changed = DesktopBackendError("snapshot_changed", "Local tracking references or history changed; reload the preview.")
         try:
             refs = self._observe()
@@ -1323,11 +1357,36 @@ class DesktopBackend:
         except DesktopBackendError:
             raise changed from None
 
-    def _origin_tag_targets(self, *, names_only=False):
+    def _read_origin_heads(self, lines):
+        heads = {}
+        for line in lines:
+            sha, sep, ref = line.partition("\t")
+            name = ref.removeprefix("refs/heads/")
+            if (not sep or not _SHA.fullmatch(sha) or sha == _ZERO or not ref.startswith("refs/heads/")
+                    or not _ref_name_valid(ref) or name in heads):
+                raise _ref_error()
+            heads[name] = sha
+        self._online_heads = heads
+
+    def list_origin_branches(self):
+        self._check_checkout()
+        output = self._fetch_output("ls-remote", "--heads", "origin", timeout=30)
+        self._check_checkout()
+        self._read_origin_heads(output.splitlines())
+        names = sorted(self._online_heads, key=lambda name: (name.casefold(), name))
+        if not _response_fits(names):
+            raise DesktopBackendError("response_too_large", "Too many remote branches to display.")
+        if self.fetched and self._online_heads != {item["name"]: item["sha"] for item in self.branches}:
+            self._invalidate_branches()
+        self._record("branches/list", "ok", f"Read {len(names)} branch names from origin.")
+        return {"origin_branches": names, "branches_fresh": self.fetched}
+
+    def _origin_tag_targets(self, *, names_only=False, include_heads=False):
         try:
             self._check_checkout()
             try:
-                output = self._fetch_output("ls-remote", "--tags", *(("--refs",) if names_only else ()), "origin", timeout=60)
+                options = ("--heads", "--tags") if include_heads else ("--tags",)
+                output = self._fetch_output("ls-remote", *options, *(("--refs",) if names_only else ()), "origin", timeout=60)
             except DesktopBackendError as error:
                 if not _session_lost(error):
                     self._check_checkout()
@@ -1339,8 +1398,12 @@ class DesktopBackend:
             raise DesktopBackendError("workflow_tags_unavailable", "Could not read origin tags for workflow matching.") from None
         direct, peeled = {}, {}
         output = output.removesuffix("\n")
+        heads = []
         for line in output.split("\n") if output else ():
             sha, separator, ref = line.partition("\t")
+            if include_heads and ref.startswith("refs/heads/"):
+                heads.append(line)
+                continue
             if not separator or not _SHA.fullmatch(sha) or sha == _ZERO or not ref.startswith("refs/tags/"):
                 raise DesktopBackendError("workflow_tags_unavailable", "Origin returned an invalid tag listing.")
             name = ref[len("refs/tags/"):]
@@ -1354,6 +1417,8 @@ class DesktopBackend:
             group[name] = sha
         if not peeled.keys() <= direct.keys():
             raise DesktopBackendError("workflow_tags_unavailable", "Origin returned an invalid tag listing.")
+        if include_heads:
+            self._read_origin_heads(heads)
         return {name: peeled.get(name, sha) for name, sha in direct.items()}
 
     def _verify_graph(self, heads, *, retry=False):
@@ -1508,12 +1573,14 @@ class DesktopBackend:
                 or (workflow_name is not None and not isinstance(workflow_name, str))):
             raise DesktopBackendError("invalid_request", "Invalid Workflow refresh options.")
         api = self._api()
-        try:
-            preview_tags = self._observe(require="tags")[1]
-        except DesktopBackendError as error:
-            if error.code != "git_refs_unavailable":
-                raise
-            preview_tags = None
+        remote_only = reset and not self.fetched and not self.tags_fresh
+        preview_tags = None
+        if not remote_only:
+            try:
+                preview_tags = self._observe(require="tags")[1]
+            except DesktopBackendError as error:
+                if error.code != "git_refs_unavailable":
+                    raise
         if self._workflow_stale and not reset:
             raise DesktopBackendError("workflow_stale", "Refresh Workflow before loading more runs.")
         if isinstance(workflow_name, str) and workflow_name.strip():
@@ -1522,13 +1589,21 @@ class DesktopBackend:
             files = self._workflow_files({row["name"]: row["sha"] for row in self.branches})
             requested = files[0] if len(files) == 1 else DEPLOY_WORKFLOW
         workflow_name = requested
+        first_page = None
         if reset or self.workflow_state is None:
             if revalidate_tags or self._tag_truth is None:
-                try:
-                    tags = self._origin_tag_targets()
-                except DesktopBackendError:
-                    self._invalidate_tags()
-                    raise
+                # The first Actions page is independent of the remote tag listing.
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    page_task = executor.submit(api.workflow_runs, self.repository, 1, workflow_name=workflow_name)
+                    try:
+                        tags = self._origin_tag_targets(include_heads=remote_only)
+                    except DesktopBackendError:
+                        self._invalidate_tags()
+                        raise
+                    try:
+                        first_page = page_task.result()
+                    except github_api.APIError as error:
+                        self._raise_api_error(error)
                 if self._synced_tag_targets is not None and tags != self._synced_tag_targets:
                     self._invalidate_tags()
                 if self.workflow_state is not None and tags != self.workflow_state["tags"]:
@@ -1538,20 +1613,26 @@ class DesktopBackend:
                 tags = self._tag_truth
             state = {"workflow_name": workflow_name,
                      "tags": tags, "next_page": 1,
-                     "pending": [], "seen": set(), "run_ids": set(), "targets": set(), "scan_limited": False}
+                     "pending": [], "seen": set(), "run_ids": set(), "targets": set(),
+                     "details": {}, "scan_limited": False}
         else:
             previous = self.workflow_state
             state = {**previous, "pending": list(previous["pending"]), "seen": set(previous["seen"]),
-                     "run_ids": set(previous["run_ids"]), "targets": set(previous["targets"])}
+                     "run_ids": set(previous["run_ids"]), "targets": set(previous["targets"]),
+                     "details": dict(previous.get("details", {}))}
         candidates = []
         warning = ""
-        while len(candidates) < 20:
+        batch_size = 5 if reset and not revalidate_tags else 20
+        while len(candidates) < batch_size:
             if not state["pending"]:
                 if state["next_page"] is None:
                     break
                 try:
-                    page = api.workflow_runs(self.repository, state["next_page"],
-                                             workflow_name=state["workflow_name"])
+                    if first_page is not None:
+                        page, first_page = first_page, None
+                    else:
+                        page = api.workflow_runs(self.repository, state["next_page"],
+                                                 workflow_name=state["workflow_name"])
                 except github_api.APIError as error:
                     if error.code == "github_auth_failed" or not candidates:
                         self._raise_api_error(error)
@@ -1581,14 +1662,45 @@ class DesktopBackend:
                 unchanged = False
             if not unchanged:
                 raise DesktopBackendError("workflow_stale", "Local tracking tags changed; refresh Workflow.")
+        elif remote_only:
+            self._check_checkout()
         rows = [row for row, _error in results]
         state["run_ids"].update(row["id"] for row in rows if type(row.get("id")) is int and row["id"] > 0)
         state["targets"].update((row["id"], row.get("run_attempt", 1), row["sha"].lower())
                                 for row in rows if row["id"] in state["run_ids"])
+        state["details"].update({
+            row["id"]: {"run_attempt": row.get("run_attempt", 1), "sha": row["sha"].lower(),
+                        "status": row.get("status"), "conclusion": row.get("conclusion")}
+            for row in rows if row["id"] in state["run_ids"]})
         payload = {"runs": rows, "has_more": bool(state["pending"] or state["next_page"]),
                    "scan_limited": state["scan_limited"], "warning": warning, "tags_fresh": self.tags_fresh}
         if not _response_fits(payload):
             raise DesktopBackendError("response_too_large", "The Workflow page is too large to display; no runs were added.")
+        if reset and revalidate_tags:
+            # A manual refresh re-reads the deployment jobs of completed runs
+            # on their next selection instead of reusing this session's cache.
+            for key in [item for item in self._completed_jobs if item[0] == self.repository]:
+                self._completed_jobs.pop(key, None)
+        if reset:
+            preview_rows = []
+            for row in rows[:5]:
+                item = dict(row)
+                details = state["details"].get(row["id"])
+                if details and details["status"] == "completed":
+                    cached = self._completed_jobs.get((
+                        self.repository, state["workflow_name"], row["id"],
+                        details["run_attempt"], details["sha"], details["conclusion"]))
+                    if cached is not None:
+                        item["jobs"] = cached
+                preview_rows.append(item)
+            key = self.repository, state["workflow_name"]
+            self._workflow_previews[key] = {"runs": preview_rows, "time": datetime.now().strftime("%H:%M:%S")}
+            if len(self._workflow_previews) > 12:
+                self._workflow_previews.pop(next(iter(self._workflow_previews)))
+        if remote_only and self._online_heads is not None:
+            names = sorted(self._online_heads, key=lambda name: (name.casefold(), name))
+            if _response_fits({**payload, "origin_branches": names}):
+                payload["origin_branches"] = names
         self.workflow_state = state
         self._workflow_stale = False
         self._record("workflow/list", "ok" if not warning else "incomplete",
@@ -1625,10 +1737,27 @@ class DesktopBackend:
                 raise
         if self._workflow_stale:
             raise DesktopBackendError("workflow_stale", "Refresh Workflow before reading jobs for this run.")
+        state = self.workflow_state
+        details = state.get("details", {}).get(run_id) or {}
+        # Completed runs reuse the deployment jobs read earlier in this session;
+        # running or re-run attempts are always queried again.
+        cache_key = None
+        if details.get("status") == "completed" and isinstance(details.get("sha"), str):
+            cache_key = (self.repository, state["workflow_name"], run_id,
+                         details.get("run_attempt", 1), details["sha"], details.get("conclusion"))
+            cached = self._completed_jobs.get(cache_key)
+            if cached is not None:
+                self._record("workflow/jobs", "ok", "Reused cached deployment jobs for the selected run.")
+                return {"run_id": run_id, "jobs": cached, "cached": True}
         try:
             jobs = self._api().workflow_run_jobs(self.repository, run_id)
         except github_api.APIError as error:
             self._raise_api_error(error)
+        if cache_key is not None:
+            self._completed_jobs.pop(cache_key, None)
+            self._completed_jobs[cache_key] = jobs
+            if len(self._completed_jobs) > 128:
+                self._completed_jobs.pop(next(iter(self._completed_jobs)))
         self._record("workflow/jobs", "ok", "Read deployment jobs for the selected run.")
         return {"run_id": run_id, "jobs": jobs}
 
@@ -1819,9 +1948,17 @@ class DesktopBackend:
             raise
 
     def compare(self, base, source):
-        if not self._branch_fresh():
-            raise DesktopBackendError("fetch_required", "Fetch origin before comparing remote branches.")
-        if base not in {item["name"] for item in self.branches} or source not in {item["name"] for item in self.branches}:
+        self.comparison = self.inspection = None
+        tracked = {item["name"] for item in self.branches}
+        online_only = not self.fetched
+        if not online_only and not self._branch_fresh():
+            raise DesktopBackendError("fetch_required", "Tracking branches changed; refresh before comparing.")
+        names = tracked
+        if online_only:
+            names = self._online_heads
+            if names is None:
+                names = {item["name"] for item in self._branch_display["branches"]}
+        if base not in names or source not in names:
             raise DesktopBackendError("branch_unverified", "Choose both branches from the current remote branch list.")
         if base == source:
             raise DesktopBackendError("invalid_branch", "Base and source branches must be different.")
@@ -1834,12 +1971,16 @@ class DesktopBackend:
             result.get("commits", []), result.get("files", []), base, source,
             result.get("base_sha", ""), result.get("source_sha", ""),
             truncated=not result.get("complete", False))
-        result["source_commits"], result["source_commits_truncated"] = self._source_commit_log(source)
-        (result["base_only_commits"], result["base_only_commits_truncated"],
-         result["source_only_commits"], result["source_only_commits_truncated"]) = \
-            self._diverged_commit_logs(base, source)
-        if not self._branch_fresh():
-            raise DesktopBackendError("fetch_required", "Tracking branches changed; Fetch before comparing again.")
+        if online_only:
+            self._check_checkout()
+            result["online_only"] = True
+        else:
+            result["source_commits"], result["source_commits_truncated"] = self._source_commit_log(source)
+            (result["base_only_commits"], result["base_only_commits_truncated"],
+             result["source_only_commits"], result["source_only_commits_truncated"]) = \
+                self._diverged_commit_logs(base, source)
+            if not self._branch_fresh():
+                raise DesktopBackendError("fetch_required", "Tracking branches changed; Fetch before comparing again.")
         self.comparison = result
         self.inspection = None
         self.reviewer_candidates.clear()
@@ -1974,17 +2115,25 @@ class DesktopBackend:
         return {"saved": True}
 
     def _comparison_matches(self, comparison, base, source):
-        if not self._branch_fresh() or not comparison or comparison is not self.comparison:
+        if (not comparison or comparison is not self.comparison or not comparison.get("complete")
+                or comparison.get("repository") != self.repository):
             return False
-        names = {item["name"] for item in self.branches}
-        # The Fetch proves the selection context. Compare and the API's
-        # pre-write recheck establish the *remote* SHA, not the cached tip.
+        if comparison.get("online_only"):
+            self._check_checkout()
+            names = self._online_heads
+            if names is None:
+                names = {item["name"] for item in self._branch_display["branches"]}
+        else:
+            if not self._branch_fresh():
+                return False
+            names = {item["name"] for item in self.branches}
         return (comparison.get("base") == base and comparison.get("source") == source
                 and base in names and source in names and base != source
                 and all(isinstance(comparison.get(key), str) and _SHA.fullmatch(comparison[key].lower())
                         and comparison[key] != _ZERO for key in ("base_sha", "source_sha")))
 
     def inspect(self, base, source):
+        self.inspection = None
         comparison = self.comparison
         if not self._comparison_matches(comparison, base, source):
             raise DesktopBackendError("comparison_stale", "Compare the selected remote branches before inspecting PRs.")
@@ -2053,6 +2202,8 @@ class DesktopBackend:
                 # A failed/uncertain write requires a fresh read-only inspection
                 # before another explicit attempt can be enabled.
                 self.inspection = None
+                if error.code in ("branch_changed", "branch_not_found", "comparison_incomplete"):
+                    self.comparison = None
                 self._raise_api_error(error)
             self.inspection = None
             if (result.get("reviewers") or {}).get("session_invalidated") is True:

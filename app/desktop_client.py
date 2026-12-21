@@ -202,9 +202,9 @@ class DesktopBackendClient:
     def describe_repository(self, path):
         return self.call("describe_repository", path=path)
 
-    def connect_repository(self, path, *, token=None, expected_repository=None):
+    def connect_repository(self, path, *, token=None, expected_repository=None, auto_saved=False):
         return self.call("connect_repository", path=path, token=token,
-                         expected_repository=expected_repository)
+                         expected_repository=expected_repository, auto_saved=auto_saved)
 
     def connect_saved_repository(self, path, *, expected_repository=None):
         return self.call("connect_saved_repository", path=path, expected_repository=expected_repository)
@@ -218,6 +218,9 @@ class DesktopBackendClient:
 
     def fetch_remote(self, *, include_tags=False):
         return self.call("fetch_remote", include_tags=include_tags)
+
+    def list_origin_branches(self):
+        return self.call("list_origin_branches")
 
     def list_branch_tags(self, *, sync=True):
         return self.call("list_branch_tags", sync=sync)

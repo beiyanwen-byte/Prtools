@@ -93,6 +93,7 @@ class DesktopApp(tk.Tk):
         self._pending_repository_intent = None
         self._initial_fetch_after_id = None
         self._initial_fetch_pending = False
+        self._branch_fetch_deferred = False
         self._saved_branches_pending = {}
         self._connected_draft = None
         self._connection_notice = ""
@@ -207,6 +208,7 @@ class DesktopApp(tk.Tk):
         self.branch_suggestion_box = None
         self.branch_suggestions.bind("<Button-1>", self._click_branch_suggestion)
         self._build()
+        self.title_var.trace_add("write", lambda *_args: self._update_controls())
         for box, selected, entry in ((self.base_box, self.base, self.base_search),
                                      (self.source_box, self.source, self.source_search)):
             selected.trace_add("write", lambda *_args, selection=selected, text=entry: text.set(selection.get()))
@@ -305,6 +307,9 @@ class DesktopApp(tk.Tk):
         self.compare_button.grid(row=0, column=4)
         self.fetch_button = ttk.Button(branch_frame, text="Fetch origin / 同步远程", command=self.fetch_remote, state="disabled")
         self.fetch_button.grid(row=0, column=5, padx=(6, 0))
+        self.branch_refresh_button = ttk.Button(branch_frame, text="刷新分支 / Branches",
+                                                command=self.refresh_origin_branches, state="disabled")
+        self.branch_refresh_button.grid(row=0, column=6, padx=(6, 0))
         ttk.Label(branch_frame, textvariable=self.base_search_count).grid(row=1, column=1, sticky="e", padx=(0, 16))
         ttk.Label(branch_frame, textvariable=self.source_search_count).grid(row=1, column=3, sticky="e", padx=(0, 8))
         ttk.Label(branch_frame, text="输入筛选 · Enter 确认 / Type to filter · Enter to select").grid(
@@ -320,6 +325,8 @@ class DesktopApp(tk.Tk):
         tags_tab = ttk.Frame(notebook, padding=8)
         workflow_tab = ttk.Frame(notebook, padding=8)
         self.tags_tab = tags_tab
+        self.pr_tab = pr_tab
+        self.diff_tab = diff_tab
         self.workflow_tab = workflow_tab
         notebook.add(workflow_tab, text="Workflow / 部署")
         notebook.add(tags_tab, text="Tags / 标签")
@@ -780,16 +787,14 @@ class DesktopApp(tk.Tk):
 
     def _connect_path(self, path, token):
         origin_url = ""
+        quick_start = self.notebook.select() in (str(self.workflow_tab), str(self.diff_tab), str(self.pr_tab))
 
         def work():
             nonlocal origin_url
             try:
-                self.backend.release_repository()
-                description = self.backend.describe_repository(path)
-                origin_url = description.get("origin_url", "")
+                info = self.backend.connect_repository(path, token=token, auto_saved=token is None)
+                origin_url = info["origin_url"]
                 if token is not None:
-                    identity = description["repository"]
-                    info = self.backend.connect_repository(path, token=token, expected_repository=identity)
                     try:
                         self.backend.save_repository_credential()
                     except DesktopBackendError as error:
@@ -797,33 +802,6 @@ class DesktopApp(tk.Tk):
                             raise
                         info["credential_storage_warning"] = True
                         info["credential_storage_hint"] = error.message
-                else:
-                    helper_error = None
-                    try:
-                        info = self.backend.connect_repository(path)
-                        identity = info["repository"]
-                    except DesktopBackendError as error:
-                        if error.code not in ("credential_missing", "credential_helper_timeout", "credential_helper_unavailable",
-                                              "github_auth_failed", "github_access_denied", "github_sso_required"):
-                            raise
-                        helper_error = error
-                        identity = description["repository"]
-                    try:
-                        saved_info = self.backend.connect_saved_repository(path, expected_repository=identity)
-                        storage_unavailable = False
-                    except DesktopBackendError as error:
-                        if error.code != "credential_store_unavailable":
-                            raise
-                        saved_info = None
-                        storage_unavailable = True
-                    if saved_info:
-                        # The worker reads the repository credential in the
-                        # repository's execution environment, never the GUI OS.
-                        info = saved_info
-                    elif helper_error:
-                        raise helper_error
-                    elif storage_unavailable:
-                        info["credential_read_warning"] = True
                 def cached(read, fallback):
                     try:
                         return read()
@@ -833,7 +811,10 @@ class DesktopApp(tk.Tk):
                         return {**fallback, "cache_state": "unavailable"}
 
                 branches = cached(lambda: self.backend.load_branches(cached=True), {"branches": []})
-                tags = cached(lambda: self.backend.list_branch_tags(sync=False), {"branches": [], "tags": []})
+                if quick_start and len(branches.get("workflow_files", [])) == 1:
+                    tags = {"branches": branches["branches"], "tags": [], "cache_state": "missing"}
+                else:
+                    tags = cached(lambda: self.backend.list_branch_tags(sync=False), {"branches": [], "tags": []})
                 settings = self.backend.load_settings()
                 return ({**info, "origin_url": origin_url}, branches, settings.get("draft", {}), tags,
                         settings.get("branch_selection"), settings.get("reviewer_selection"),
@@ -1002,10 +983,24 @@ class DesktopApp(tk.Tk):
                 "outcome": "warning",
                 "detail": activity_detail,
             })
-        self.status.set(f"已连接 {info['repository']} ({visibility})；{cache_notice}；等待刷新 / Refresh pending"
+        branch_only = self.notebook.select() in (str(self.diff_tab), str(self.pr_tab))
+        self._branch_fetch_deferred = branch_only or (self.notebook.select() == str(self.workflow_tab)
+                                                       and len(self._tag_workflow_files()) == 1)
+        next_step = ("正在读取部署记录 / Loading deployments" if self._branch_fetch_deferred
+                     else "等待刷新 / Refresh pending")
+        self.status.set(f"已连接 {info['repository']} ({visibility})；{cache_notice}；{next_step}"
                         + (f"；{self._connection_notice}" if self._connection_notice else ""))
         self._connection_notice = ""
         self._update_controls()
+        if self._branch_fetch_deferred:
+            if branch_only:
+                self.refresh_origin_branches()
+                return
+            preview = cache.get("preview")
+            if preview:
+                self._workflow_tags_loaded(preview, reset=True, update_status=False)
+            self.load_workflow_tags(reset=True)
+            return
         self._initial_fetch_pending = True
         self._initial_fetch_after_id = self.after_idle(self._start_initial_fetch)
 
@@ -1013,6 +1008,34 @@ class DesktopApp(tk.Tk):
         self._initial_fetch_after_id = None
         if self._initial_fetch_pending and not self.busy and self.repo_info:
             self.fetch_remote()
+
+    def refresh_origin_branches(self):
+        if self.repo_info and not self.busy:
+            self._run_async("读取远程分支名… / Listing origin branches…", self.backend.list_origin_branches,
+                            self._origin_branches_loaded, read_only=True)
+
+    def _origin_branches_loaded(self, result):
+        names = result["origin_branches"]
+        self.remote_branches = names
+        if self.remote_fresh and not result.get("branches_fresh"):
+            self.remote_fresh = False
+            self.tags_fresh = False
+            self._invalidate_selection()
+        for field, selected, search in (("base", self.base, self.base_search),
+                                        ("source", self.source, self.source_search)):
+            typed = search.get()
+            if selected.get() and self._selected_remote_branch(selected) not in names:
+                selected.set("")
+                search.set(typed)
+            saved = self._saved_branches_pending.get(field)
+            if saved in names and not search.get():
+                selected.set("origin/" + self._saved_branches_pending.pop(field))
+        self._filter_branch_options()
+        for box in (self.base_box, self.source_box):
+            if self.focus_get() is box:
+                self._branch_input_changed(box)
+        self.status.set(f"远程分支已更新 / Origin branches: {len(names)}")
+        self._update_controls()
 
     def fetch_remote(self):
         if not self.repo_info:
@@ -1030,6 +1053,7 @@ class DesktopApp(tk.Tk):
                         update_status=not initial, read_only=True)
 
     def _begin_ref_sync(self, *, combined):
+        self._branch_fetch_deferred = False
         self._online_tag_available = False
         self.remote_fresh = False
         self.tags_fresh = False
@@ -1246,6 +1270,9 @@ class DesktopApp(tk.Tk):
         return self.notebook.select() == str(self.tags_tab)
 
     def _notebook_tab_changed(self, _event=None):
+        if self._branch_fetch_deferred and self._tag_tab_is_selected():
+            self._initial_fetch_pending = True
+            self._start_initial_fetch()
         if self._tag_tab_is_selected():
             self._leave_workflow_details()
             self._queue_branch_tag_load()
@@ -1542,20 +1569,24 @@ class DesktopApp(tk.Tk):
                 DesktopBackendError("workflow_invalid", "Invalid workflow data returned by backend."),
                 reset=reset, update_status=update_status)
             return
+        if "origin_branches" in result:
+            self._origin_branches_loaded(result)
+        preview = result.get("time")
         restore = None
         if reset:
             _, selected_row = self._workflow_visible_selection()
             if selected_row is not None:
                 restore = self._workflow_run_identity(selected_row)
             self._clear_workflow_rows()
-            self.workflow_refreshed_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+            self.workflow_refreshed_at = preview or datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
         if result.get("tags_fresh") is False and self.tags_fresh:
             self._revoke_tag_freshness("Tags 未同步；需刷新 / Tags not synchronized; refresh required")
         self.workflow_loaded = True
-        self._workflow_stale = False
+        self._workflow_stale = bool(preview)
         self._workflow_load_error = False
         self.workflow_has_more = bool(result.get("has_more"))
         self._workflow_snapshot_notices = tuple(message for condition, message in (
+            (preview, "上次会话内缓存，正在更新 / Cached preview; refreshing"),
             (result.get("scan_limited"), "已达到历史扫描上限 / History scan limit reached."),
             (result.get("warning"), "部分历史加载失败，可继续重试 / Some history could not be loaded; retry is available."),
         ) if condition)
@@ -1565,7 +1596,7 @@ class DesktopApp(tk.Tk):
         self._rebuild_workflow_environments()
         if update_status:
             self.status.set("Workflow 数据已加载 / Workflow data loaded")
-        self._project_workflow_rows(restore=restore, default_preview=reset)
+        self._project_workflow_rows(restore=restore)
 
     def _workflow_default_values(self, row):
         groups = self._workflow_job_groups(row)
@@ -1582,7 +1613,7 @@ class DesktopApp(tk.Tk):
             unavailable = "—"
         return (state, counts or unavailable, self._workflow_local_time(row.get("created_at"))), bool(groups["failed"])
 
-    def _project_workflow_rows(self, *, restore=None, default_preview=False):
+    def _project_workflow_rows(self, *, restore=None):
         tree = self.workflow_list
         old_selection = self._workflow_visible_selection()[0]
         filtered = self._workflow_environment is not None
@@ -1617,9 +1648,6 @@ class DesktopApp(tk.Tk):
         ordered = [iid for _, iid in dated] + undated
         visible = set(ordered)
         selected = old_selection if old_selection in visible else restored
-        authorize_default = default_preview and not filtered and selected is None and bool(ordered)
-        if authorize_default:
-            selected = ordered[0]
         # set_children reorders/reattaches source IDs and detaches all others.
         # Explicitly remove hidden selection/focus before Tk queues selection events.
         for iid in tree.selection():
@@ -1635,8 +1663,6 @@ class DesktopApp(tk.Tk):
             tree.see(selected)
         self._workflow_selected()
         self._render_workflow_result()
-        if authorize_default:
-            self._authorize_workflow_approvals(selected)
 
     def _render_workflow_result(self):
         if not self.workflow_loaded and not self._workflow_load_error:
@@ -3115,7 +3141,7 @@ class DesktopApp(tk.Tk):
         messagebox.showwarning("分支选择未保存 / Branches not saved", error.message, parent=self)
 
     def compare(self):
-        if not self.repo_info or not self.remote_fresh or self.busy or self._branch_input_pending():
+        if not self.repo_info or self.busy or self._branch_input_pending():
             return
         base, source = self._selected_remote_branch(self.base), self._selected_remote_branch(self.source)
         if not base or not source or base == source or base not in self.remote_branches or source not in self.remote_branches:
@@ -3134,11 +3160,12 @@ class DesktopApp(tk.Tk):
         self.inspection = None
         self.reviewer_results.delete(0, "end")
         self.reviewers = []
-        if self.draft_context != context:
+        if self.draft_context != context and (not result.get("online_only") or
+                (not self.title_var.get().strip() and not self.body.get("1.0", "end-1c").strip())):
             self.title_var.set(result.get("default_title", ""))
             self.body.delete("1.0", "end")
             self.body.insert("1.0", result.get("default_body", ""))
-        self.draft_context = context
+            self.draft_context = context
         self.file_items = list(result.get("files", []))
         self._render_file_tree()
         self._set_patch("Select a changed file to view its remote patch.")
@@ -3184,6 +3211,8 @@ class DesktopApp(tk.Tk):
         self.pr_result.configure(text="")
         self.pr_link.configure(text="")
         self.result_url = ""
+        if result.get("online_only"):
+            self._clear_commit_history("在线比较仅显示远端差异；完整历史需要 Fetch / Fetch for local commit history")
         if result.get("complete"):
             self.status.set("远程比较完成 / Remote comparison complete")
         else:
@@ -3462,8 +3491,9 @@ class DesktopApp(tk.Tk):
                         lambda _result: self.status.set("设置已保存；reviewer 下次加载时需重新验证 / Settings saved; reviewers will be revalidated next time"))
 
     def inspect(self):
-        if not self.remote_fresh:
+        if not self._can_inspect():
             return
+        self.inspection = None
         base, source = self._selected_remote_branch(self.base), self._selected_remote_branch(self.source)
         self._run_async("检查是否已有匹配的开放 PR… / Inspecting open PRs…",
                         lambda: self.backend.inspect(base, source), self._inspected)
@@ -3550,6 +3580,8 @@ class DesktopApp(tk.Tk):
             self.status.set(self._create_disabled_reason())
 
     def _pr_create_failed(self, error):
+        if error.code in ("branch_changed", "branch_not_found", "comparison_incomplete", "comparison_stale"):
+            self._invalidate_selection()
         self.pr_result.configure(
             text=f"PR 创建失败：{error.message} / Pull request failed: {error.message}")
         self.status.set(error.message)
@@ -3616,9 +3648,11 @@ class DesktopApp(tk.Tk):
                 # publishing the confirmed write and its link.
                 self._clear_lost_session(DesktopBackendError(
                     "github_auth_failed", "GitHub authentication was rejected during the review request."))
+            else:
+                self.inspection = {"exists": True, "pull_request": pr}
             self.result_url = pr.get("url", "")
             reviewer_status = ("；审核人请求未确认，请检查 PR / Reviewer request not confirmed; inspect the PR"
-                               if reviewers_lost_session else "")
+                               if reviewers.get("confirmed") is False else "")
             copilot_status = (
                 "；Copilot review 已请求 / Copilot review requested"
                 if copilot.get("confirmed") else
@@ -3687,6 +3721,7 @@ class DesktopApp(tk.Tk):
         self._connection_notice = ""
         self._local_activity_records.clear()
         self._initial_fetch_pending = False
+        self._branch_fetch_deferred = False
         if self._initial_fetch_after_id:
             self.after_cancel(self._initial_fetch_after_id)
             self._initial_fetch_after_id = None
@@ -3823,7 +3858,11 @@ class DesktopApp(tk.Tk):
             exact = ""
         elif exact not in matches:
             if not text or len(matches) != 1:
-                self.status.set("请选择匹配的远程分支 / Select a matching remote branch")
+                if text and not matches:
+                    self.status.set(f"{self.repo_info['repository']} 未找到匹配分支，请核对仓库或点击「刷新分支」"
+                                    " / No match; check the repository or refresh branches")
+                else:
+                    self.status.set("请选择匹配的远程分支 / Select a matching remote branch")
                 return "break"
             exact = matches[0]
         previous = selected.get()
@@ -3901,12 +3940,19 @@ class DesktopApp(tk.Tk):
         self.pr_canvas.yview_scroll(-int(event.delta / 120) * 3, "units")
         return "break"
 
+    def _can_inspect(self):
+        return bool(self.repo_info and self.comparison and self.comparison.get("complete")
+                    and (self.remote_fresh or self.comparison.get("online_only"))
+                    and self.comparison.get("repository") == self.repo_info["repository"]
+                    and self.comparison.get("base") == self._selected_remote_branch(self.base)
+                    and self.comparison.get("source") == self._selected_remote_branch(self.source)
+                    and not self.busy and not self._branch_input_pending())
+
     def _can_start_create(self):
-        return bool(self.repo_info and self.remote_fresh and self.comparison and self.comparison.get("complete")
+        return bool(self._can_inspect()
                     and isinstance(self.comparison.get("ahead_by"), int)
                     and self.comparison["ahead_by"] > 0 and self.inspection
-                    and not self.inspection.get("exists") and self.title_var.get().strip()
-                    and not self.busy and not self._branch_input_pending())
+                    and not self.inspection.get("exists") and self.title_var.get().strip())
 
     def _can_create(self):
         return bool(self._can_start_create()
@@ -3921,10 +3967,10 @@ class DesktopApp(tk.Tk):
             return "请先确认分支，或按 Esc 取消筛选 / Select a branch or press Esc to cancel filtering."
         if not self.comparison:
             return "请先比较 Base 和 Source / Compare Base and Source first."
-        if not self.remote_fresh:
-            return "请先 Fetch 并重新比较 / Fetch and compare again."
         if not self.comparison.get("complete"):
             return "比较结果不完整，暂不能创建 PR / Comparison is incomplete; PR creation is disabled."
+        if not self._can_inspect():
+            return "请重新比较当前分支 / Compare the selected branches again."
         ahead_by = self.comparison.get("ahead_by")
         if not isinstance(ahead_by, int) or ahead_by <= 0:
             return "Source 没有领先提交 / Source has no commits ahead of Base."
@@ -3968,7 +4014,8 @@ class DesktopApp(tk.Tk):
         base = self._selected_remote_branch(self.base)
         source = self._selected_remote_branch(self.source)
         self.compare_button.configure(
-            state="normal" if self.repo_info and self.remote_fresh and not self.busy
+            text="比较 / Compare" if self.remote_fresh or not self.repo_info else "在线比较 / Compare",
+            state="normal" if self.repo_info and not self.busy
             and not branch_input_pending and base and source and base != source and base in self.remote_branches
             and source in self.remote_branches else "disabled")
         self.reviewer_search_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
@@ -3976,6 +4023,7 @@ class DesktopApp(tk.Tk):
         self.reviewer_remove_button.configure(state="normal" if self.selected_reviewers and not self.busy else "disabled")
         self.save_button.configure(state="normal" if self.repo_info and not self.busy and not branch_input_pending else "disabled")
         self.fetch_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
+        self.branch_refresh_button.configure(state="normal" if self.repo_info and not self.busy else "disabled")
         tag_retry = self._tags_need_retry()
         self.tag_refresh_button.configure(
             state="normal" if self.repo_info and (not self.busy or self._association_worker)
@@ -4006,9 +4054,7 @@ class DesktopApp(tk.Tk):
         self.workflow_related_checkbox.configure(
             state="normal" if self.repo_info and selected_row and selected_row.get("sha")
             and not self._workflow_stale else "disabled")
-        can_inspect = bool(self.remote_fresh and self.comparison and self.comparison.get("complete")
-                           and not self.busy and not branch_input_pending)
-        self.inspect_button.configure(state="normal" if can_inspect else "disabled")
+        self.inspect_button.configure(state="normal" if self._can_inspect() else "disabled")
         can_start_create = self._can_start_create()
         self.create_button.configure(state="normal" if can_start_create else "disabled")
         self.create_hint.configure(text=self._create_disabled_reason())

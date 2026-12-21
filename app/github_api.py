@@ -7,12 +7,15 @@ persists them or returns them to a browser.
 from __future__ import annotations
 
 import json
+import os
 import re
+import ssl
+import sys
 import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 
 API_URL = "https://api.github.com"
@@ -172,6 +175,18 @@ def _opener():
     class NoRedirect(HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
+
+    # Some macOS Python installations do not ship an OpenSSL CA bundle. Use
+    # the OS-provided bundle only when Python has no default or explicit CA path.
+    if sys.platform == "darwin":
+        paths = ssl.get_default_verify_paths()
+        system_bundle = "/etc/ssl/cert.pem"
+        if (not paths.cafile and not paths.capath
+                and paths.openssl_cafile_env not in os.environ
+                and paths.openssl_capath_env not in os.environ
+                and os.path.isfile(system_bundle)):
+            context = ssl.create_default_context(cafile=system_bundle)
+            return build_opener(NoRedirect(), HTTPSHandler(context=context))
     return build_opener(NoRedirect())
 
 
@@ -202,6 +217,10 @@ def _safe_transport_error(error, *, write=False):
         return APIError("github_api_error", "GitHub returned an API error.", status)
     if write:
         return APIError("github_write_uncertain", "GitHub did not confirm the write. Inspect GitHub before retrying.", 502)
+    reason = error.reason if isinstance(error, URLError) else error
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return APIError("github_tls_verification_failed",
+                        "GitHub API certificate verification failed. Check your Python CA certificates or HTTPS proxy.", 502)
     return APIError("github_unavailable", "Could not reach GitHub. Retry the request.", 502)
 
 
@@ -759,16 +778,7 @@ class GitHubAPI:
         return {"created": True, "tag": tag, "sha": sha}
 
     def _branch_tips(self, repository, selected):
-        tips = {}
-        page = 1
-        while True:
-            result = self.branches(repository, page)
-            tips.update({x["name"]: x["sha"] for x in result["branches"] if x["name"] in selected})
-            if selected.issubset(tips):
-                return tips
-            if result["complete"]:
-                raise APIError("branch_not_found", "A selected remote branch is no longer available. Reload branches.")
-            page = result["next_page"]
+        return {name: self.branch_tip(repository, name)["sha"] for name in sorted(selected)}
 
     def compare(self, repository, base, source):
         owner, name = _repo_parts(repository)
@@ -982,7 +992,7 @@ class GitHubAPI:
                 raise APIError("invalid_reviewers", "The reviewer selection is invalid.")
         existing = self.inspect(repository, base, source)
         if existing["exists"]:
-            return {"created": False, "existing": existing, "reviewers": {"requested": False}}
+            return {"created": False, "existing": existing["pull_request"], "reviewers": {"requested": False}}
         fresh = self.compare(repository, base, source)
         if not fresh["complete"]:
             raise APIError("comparison_incomplete", "The remote comparison is incomplete; pull request creation is disabled.")

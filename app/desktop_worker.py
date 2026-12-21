@@ -25,7 +25,8 @@ def dispatch(backend, request):
         return backend.describe_repository(request.get("path", ""))
     if action == "connect_repository":
         return backend.connect_repository(request.get("path", ""), token=request.get("token"),
-                                          expected_repository=request.get("expected_repository"))
+                                          expected_repository=request.get("expected_repository"),
+                                          auto_saved=_bool_field(request, "auto_saved"))
     if action == "connect_saved_repository":
         return backend.connect_saved_repository(request.get("path", ""),
                                                 expected_repository=request.get("expected_repository"))
@@ -33,6 +34,8 @@ def dispatch(backend, request):
         return backend.save_repository_credential()
     if action == "load_branches":
         return backend.load_branches()
+    if action == "list_origin_branches":
+        return backend.list_origin_branches()
     if action == "fetch_remote":
         return backend.fetch_remote(include_tags=_bool_field(request, "include_tags"))
     if action == "list_branch_tags":
