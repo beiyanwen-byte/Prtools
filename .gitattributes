@@ -1,0 +1,6 @@
+*.sh text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.ttc binary
+prtools-gui binary
+prtools-worker binary

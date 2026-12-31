@@ -1,0 +1,10 @@
+[package]
+name = "prtools-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared helpers for the Prtools Rust rewrite: redaction, diagnostics log, WSL path parsing, NFR-3 guard."
+
+[dependencies]
+# 故意零依赖：redaction、日志与 WSL 路径解析只用 std 实现，
+# 避免引入 regex 等未授权依赖（依赖白名单仅 serde/serde_json/thiserror）。

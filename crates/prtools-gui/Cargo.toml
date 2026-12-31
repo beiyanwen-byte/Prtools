@@ -1,0 +1,27 @@
+[package]
+name = "prtools-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrTools desktop GUI (L4/L5 infrastructure): eframe/egui 0.38 shell, line JSON IPC client, single-instance guard."
+
+[dependencies]
+prtools-proto = { path = "../prtools-proto" }
+prtools-common = { path = "../prtools-common" }
+prtools-gitops = { path = "../prtools-gitops" }
+# design.md §2-Q1：egui/eframe 0.38（glow），与 lite-idea-rust 同版本（spike-validated）。
+eframe = { version = "0.38.1", features = ["glow"] }
+egui = "0.38.1"
+# 原生文件夹选择对话框（对齐 desktop_gui.py:703-706 `filedialog.askdirectory`）。
+# 0.18 的 Linux xdg-portal 后端走 ashpd，不引入 gtk3 开发依赖；wayland-sys 的
+# dlopen 特性已由 eframe/winit 打开，无需 pkg-config。
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+# 单实例文件锁：flock(LOCK_EX|LOCK_NB)，对齐 single_instance.py:137-151。
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

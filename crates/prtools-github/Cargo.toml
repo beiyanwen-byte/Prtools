@@ -1,0 +1,33 @@
+[package]
+name = "prtools-github"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "L1 bounded GitHub API client for the Prtools Rust rewrite (fixed error codes, offline-testable)."
+
+[dependencies]
+# workspace 内契约层与共享辅助层（错误码 / redact）
+prtools-proto = { path = "../prtools-proto" }
+prtools-common = { path = "../prtools-common" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# design.md §2-Q6：reqwest blocking + rustls + rustls-native-certs 系统根；
+# 不引入 tokio（worker 为 std 线程模型），不用 native-tls。
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "rustls-tls-native-roots",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# AC-N35/ENV-08 加法语义：系统信任库定位（rustls-native-certs 的既有传递依赖，
+# 此处显式声明用于绕过其 SSL_CERT_FILE/DIR 替换行为，自行合并系统根与追加根）。
+openssl-probe = "0.2"
+
+[dev-dependencies]
+# tls_trust.rs 回环服务器：与 reqwest 相同的 rustls 0.23 + ring 提供者。
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "logging",
+    "tls12",
+] }

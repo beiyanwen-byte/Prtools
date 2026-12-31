@@ -1,0 +1,21 @@
+[package]
+name = "prtools-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stateful desktop backend session for the Prtools Rust rewrite (L4): 28 IPC actions, checkout revalidation, caches, snapshots, activity, credentials orchestration."
+
+[dependencies]
+prtools-proto = { path = "../prtools-proto" }
+prtools-common = { path = "../prtools-common" }
+prtools-github = { path = "../prtools-github" }
+prtools-gitops = { path = "../prtools-gitops" }
+prtools-secure = { path = "../prtools-secure" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# pom.xml 版本建议读取需要严格的 XML 解析（Python xml.etree 的等价物）；
+# 拒绝 DOCTYPE/ENTITY 在解析前手工完成（desktop_backend.py:1774-1776）。
+quick-xml = "0.41"
+
+[dev-dependencies]
+tempfile = "3"

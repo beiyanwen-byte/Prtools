@@ -1,0 +1,11 @@
+[package]
+name = "prtools-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Line-oriented JSON IPC worker for the Prtools Rust rewrite (L4): strict request validation, dispatch to the stateful backend, fixed error mapping."
+
+[dependencies]
+prtools-proto = { path = "../prtools-proto" }
+prtools-backend = { path = "../prtools-backend" }
+serde_json = "1"

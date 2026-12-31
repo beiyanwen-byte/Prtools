@@ -1,0 +1,7 @@
+.preferences.json
+.preferences.json.lock
+.preferences.*.tmp
+desktop.log
+desktop.log.1
+/target/
+/dist/

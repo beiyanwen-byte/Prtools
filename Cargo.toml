@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/prtools-proto", "crates/prtools-common", "crates/prtools-github", "crates/prtools-secure", "crates/prtools-gitops", "crates/prtools-backend", "crates/prtools-worker", "crates/prtools-gui"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+# NFR-3 / AC-N39 / AC-40：本项目禁止任何 rust-toolchain / rust-toolchain.toml
+# 文件，也禁止 rustup override。工具链由全局 rustup stable 管理（见 README.md）。
+# 该约束由 crates/prtools-common 中的 nfr3_toolchain_guard 测试自动执行。
+
+# 受控偏离（空间）：dev/test 二进制默认带完整 debug 符号，egui/wgpu/vello 静态
+# 链接后单个测试二进制约 330MB，多次重链接会堆积数 GB。关闭 debug 信息可显著缩小
+# 体积（代价：panic 无行号，调试用 `--profile dev` 覆盖或改回 2）。见 README.md。
+[profile.dev]
+debug = 0
+# 关闭 incremental（实测 ~980MB/数百会话目录）；接受改代码后多些重编译。
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
