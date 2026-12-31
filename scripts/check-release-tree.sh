@@ -2,8 +2,10 @@
 # Prtools 发布树边界核查 / Release-tree boundary check（AC-N41 / AC-N42 / AGENTS.md）
 #
 # 用法：
-#   scripts/check-release-tree.sh [--kind wsl|wsl-source|full] [DIR]
+#   scripts/check-release-tree.sh [--kind wsl|wsl-source|full|full-source] [DIR]
 #     --kind wsl   （默认）检查 WSL/Linux 免安装包（prtools-gui + prtools-worker + 脚本 + 文档）
+#     --kind wsl-source 检查含 Rust 源码清单和 Windows EXE 的 WSL/Linux 补充包。
+#     --kind full-source 检查源码、文档、WSL/Linux 程序和 Windows 原生程序的双平台交付树。
 #     --kind full  检查完整 Prtools 发布树（Prtools.exe + prtools-worker.exe + Linux worker +
 #                  三平台启动脚本 + README + docs/操作说明.md + .gitignore）
 #     DIR          待检查目录，默认 <repo>/dist/wsl
@@ -61,6 +63,10 @@ case "$KIND" in
       mapfile -t SOURCE_FILES < "$ROOT/packaging/wsl/source-files.txt" || exit 1
       REQUIRED+=("${SOURCE_FILES[@]}")
       ALLOWED+=("${SOURCE_FILES[@]}")
+      ALLOWED+=("scripts/generate-tls-fixtures.sh")
+      REQUIRED+=("Prtools.exe" "prtools-worker.exe" "start-desktop.cmd")
+      ALLOWED+=("Prtools.exe" "prtools-worker.exe" "start-desktop.cmd")
+      BINARIES+=("Prtools.exe" "prtools-worker.exe")
     fi
     ;;
   full)
@@ -89,8 +95,21 @@ case "$KIND" in
     )
     BINARIES=("Prtools.exe" "prtools-worker.exe" "prtools-worker")
     ;;
+  full-source)
+    [ -n "$DIR" ] || DIR="$ROOT/dist/release-source"
+    mapfile -t SOURCE_FILES < "$ROOT/packaging/wsl/source-files.txt" || exit 1
+    REQUIRED=(
+      ".gitignore" "README.md" "Cargo.toml" "Cargo.lock"
+      "Prtools.exe" "prtools-worker.exe" "prtools-worker"
+      "start-desktop.cmd" "start-desktop.sh"
+      "docs/操作说明.md" "docs/功能需求与规则.md" "docs/接口文档.md"
+      "${SOURCE_FILES[@]}"
+    )
+    ALLOWED=("${REQUIRED[@]}" "prtools-gui" "prtools-worker")
+    BINARIES=("Prtools.exe" "prtools-worker.exe" "prtools-worker" "prtools-gui")
+    ;;
   *)
-    echo "未知 --kind: $KIND（可用 wsl|wsl-source|full）" >&2
+    echo "未知 --kind: $KIND（可用 wsl|wsl-source|full|full-source）" >&2
     exit 2
     ;;
 esac

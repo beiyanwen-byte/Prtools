@@ -511,13 +511,11 @@ mod windows_store {
     use super::*;
     use std::ptr;
     use windows::core::PWSTR;
-    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
     use windows::Win32::Security::Credentials::{
-        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_TYPE_GENERIC,
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
+        CRED_TYPE_GENERIC,
     };
-
-    const ERROR_NOT_FOUND: u32 = 1168;
-    const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
 
     #[derive(Debug, Default)]
     pub struct WindowsCredentialStore;
@@ -539,8 +537,8 @@ mod windows_store {
                     &mut entry,
                 )
             };
-            if !ok.as_bool() {
-                if GetLastError().0 == ERROR_NOT_FOUND {
+            if let Err(error) = ok {
+                if error.code() == ERROR_NOT_FOUND.to_hresult() {
                     return Ok(None);
                 }
                 return Err(CredentialStorageError::new(
@@ -607,7 +605,7 @@ mod windows_store {
             for byte in blob.iter_mut() {
                 unsafe { ptr::write_volatile(byte, 0) };
             }
-            if ok.as_bool() {
+            if ok.is_ok() {
                 Ok(())
             } else {
                 Err(CredentialStorageError::new(
@@ -626,7 +624,7 @@ mod windows_store {
                     0,
                 )
             };
-            if ok.as_bool() || GetLastError().0 == ERROR_NOT_FOUND {
+            if ok.is_ok() || ok.is_err_and(|error| error.code() == ERROR_NOT_FOUND.to_hresult()) {
                 Ok(())
             } else {
                 Err(CredentialStorageError::new(

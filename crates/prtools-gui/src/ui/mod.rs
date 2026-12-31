@@ -1686,7 +1686,9 @@ fn draw_pr_page(ui: &mut egui::Ui, state: &mut AppState, job: &mut Option<Job>) 
                                 ui.label(egui::RichText::new("标题 / Title").color(theme::TEXT));
                             },
                         );
-                        theme::text_field(ui, &mut state.title, !state.busy, field_w);
+                        if theme::text_field(ui, &mut state.title, !state.busy, field_w).changed() {
+                            state.note_title_edited();
+                        }
                     });
                     ui.add_space(4.0);
                     // 正文 / Description
@@ -1702,15 +1704,19 @@ fn draw_pr_page(ui: &mut egui::Ui, state: &mut AppState, job: &mut Option<Job>) 
                                 );
                             },
                         );
-                        theme::multiline_field(ui, field_w, 120.0, |ui| {
+                        let body_edited = theme::multiline_field(ui, field_w, 120.0, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut state.body)
                                     .frame(egui::Frame::NONE)
                                     .text_color(theme::TEXT)
                                     .desired_width((field_w - 10.0).max(40.0))
                                     .desired_rows(8),
-                            );
+                            )
+                            .changed()
                         });
+                        if body_edited {
+                            state.note_body_edited();
+                        }
                     });
                     ui.add_space(8.0);
 

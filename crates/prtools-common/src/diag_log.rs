@@ -16,6 +16,31 @@ pub const LOG_MAX_BYTES: u64 = 256 * 1024;
 const LOG_FILE: &str = "desktop.log";
 const ROTATED_FILE: &str = "desktop.log.1";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimingRecord<'a> {
+    pub platform: &'a str,
+    pub mode: &'a str,
+    pub stage: &'a str,
+    pub cache_hit: Option<bool>,
+    pub duration_ms: u64,
+    pub outcome: &'a str,
+    pub count: Option<u64>,
+}
+
+impl<'a> TimingRecord<'a> {
+    pub fn new(
+        platform: &'a str,
+        mode: &'a str,
+        stage: &'a str,
+        cache_hit: Option<bool>,
+        duration_ms: u64,
+        outcome: &'a str,
+        count: Option<u64>,
+    ) -> Self {
+        Self { platform, mode, stage, cache_hit, duration_ms, outcome, count }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DiagLog {
     directory: PathBuf,
@@ -44,6 +69,24 @@ impl DiagLog {
     /// `duration_ms` 为 `None` 时省略耗时列（对齐 Python `duration_ms=None`）。
     pub fn log_event(&self, action: &str, outcome: &str, duration_ms: Option<u64>) {
         let _ = self.write_event(action, outcome, duration_ms);
+    }
+
+    /// 只记录脱敏阶段耗时：平台/本地模式固定标识、阶段、缓存命中、数量和固定结果码。
+    /// 不接收路径、仓库名、分支名、URL、响应正文或凭据。
+    pub fn log_timing(&self, timing: TimingRecord) {
+        let platform = if timing.platform == "windows" { "win" } else { "unix" };
+        let mode = if timing.mode == "wsl" { "wsl" } else { "local" };
+        let cache = match timing.cache_hit {
+            Some(true) => "cache=hit",
+            Some(false) => "cache=miss",
+            None => "cache=na",
+        };
+        let count = timing.count.map(|value| format!(" count={value}")).unwrap_or_default();
+        let detail = format!(
+            "platform={platform} mode={mode} stage={} {cache}{count}", timing.stage,
+        );
+        let _ = self.write_event("timing", timing.outcome, Some(timing.duration_ms));
+        let _ = self.write_event(detail.as_str(), timing.outcome, Some(timing.duration_ms));
     }
 
     fn write_event(
@@ -142,6 +185,26 @@ mod tests {
         assert!(cols[3].ends_with("ms"), "duration column: {}", cols[3]);
         let cols2: Vec<&str> = lines[1].split('\t').collect();
         assert_eq!(cols2.len(), 3, "duration omitted when None: {lines:?}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn timing_details_use_fixed_fields_and_no_private_values() {
+        let dir = temp_dir("timing");
+        let log = DiagLog::new(&dir);
+        log.log_timing(TimingRecord::new(
+            "windows", "local", "branch.remote.list", Some(false), 15050, "ok", Some(42),
+        ));
+        let text = fs::read_to_string(dir.join(LOG_FILE)).expect("read timing log");
+        assert!(text.contains("platform=win"));
+        assert!(text.contains("mode=local"));
+        assert!(text.contains("stage=branch.remote.list"));
+        assert!(text.contains("cache=miss"));
+        assert!(text.contains("count=42"));
+        assert!(text.contains("15050ms"));
+        assert!(!text.contains("C:\\"));
+        assert!(!text.contains("github.com"));
+        assert!(!text.contains("ghp_"));
         fs::remove_dir_all(&dir).ok();
     }
 

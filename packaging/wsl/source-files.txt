@@ -77,3 +77,6 @@ packaging/wsl/start-desktop.sh
 scripts/build-wsl-package.sh
 scripts/check-release-tree.sh
 scripts/package-wsl-source.sh
+packaging/windows/start-desktop.cmd
+docs/操作说明.md
+scripts/generate-tls-fixtures.sh

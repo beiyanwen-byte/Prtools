@@ -10,7 +10,7 @@ pub mod diag_log;
 pub mod redact;
 pub mod wsl;
 
-pub use diag_log::{log_event, DiagLog, LOG_MAX_BYTES};
+pub use diag_log::{log_event, DiagLog, TimingRecord, LOG_MAX_BYTES};
 pub use redact::{contains_secret, redact, REDACTED};
 pub use wsl::parse_wsl_path;
 

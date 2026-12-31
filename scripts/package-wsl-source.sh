@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Produce a standalone source + executable tree. Never write directly into a checkout.
+# Produce a standalone source + executable tree (WSL/Linux and Windows). Never write directly into a checkout.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$ROOT"
@@ -26,6 +26,14 @@ while IFS= read -r file; do
   if [[ $file == *.sh ]]; then mode=0755; fi
   install -D -m "$mode" "$src" "$stage/runtime/$file"
 done < packaging/wsl/source-files.txt
+install -m 0644 packaging/windows/start-desktop.cmd "$stage/runtime/start-desktop.cmd"
+for binary in Prtools.exe prtools-worker.exe; do
+  if [[ ! -f target/release/$binary ]]; then
+    echo "Missing native Windows artifact: target/release/$binary" >&2
+    exit 1
+  fi
+  install -m 0755 "target/release/$binary" "$stage/runtime/$binary"
+done
 install -m 0644 packaging/wsl/source-README.md "$stage/runtime/README.md"
 sed -i 's|(\.\./\.\./docs/|(docs/|g' "$stage/runtime/README.md"
 guide="$stage/runtime/docs/操作说明.md"

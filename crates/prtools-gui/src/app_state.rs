@@ -767,7 +767,10 @@ pub struct AppState {
     pub pending_branch_save: bool,
     compare_after_swap_save: bool,
     // 仅在本次仓库连接中保留交换前编辑过的草稿，按目标和来源分开。
-    swap_drafts: HashMap<DraftContext, (String, String)>,
+    swap_drafts: HashMap<DraftContext, (String, String, bool, bool)>,
+    // None 表示该字段已手动编辑；Some 保留最近一次由比较生成的默认文本。
+    auto_title: Option<String>,
+    auto_body: Option<String>,
     pub connected_draft: Option<Value>,
     pub draft_context: Option<DraftContext>,
     /// 保存分支失败时的警告正文（messagebox 内容；状态栏另有固定文案）。
@@ -948,6 +951,8 @@ impl AppState {
             pending_branch_save: false,
             compare_after_swap_save: false,
             swap_drafts: HashMap::new(),
+            auto_title: None,
+            auto_body: None,
             connected_draft: None,
             draft_context: None,
             branch_save_warning: None,
@@ -2163,9 +2168,13 @@ impl AppState {
                 base: (!base_name.is_empty()).then(|| base_name.clone()),
                 source: (!source_name.is_empty()).then(|| source_name.clone()),
             });
+            self.auto_title = None;
+            self.auto_body = None;
         } else {
             self.title.clear();
             self.body.clear();
+            self.auto_title = None;
+            self.auto_body = None;
             self.draft_context = None;
         }
 
@@ -2538,6 +2547,8 @@ impl AppState {
                     base: (!draft_base.is_empty()).then_some(draft_base),
                     source: (!draft_source.is_empty()).then_some(draft_source),
                 });
+                self.auto_title = None;
+                self.auto_body = None;
             }
         }
 
@@ -3550,11 +3561,11 @@ impl AppState {
         if !self.can_compare() {
             return None;
         }
-        let generated = self.comparison.as_ref().is_some_and(|result| {
-            self.title == value_text_or_empty(result.get("default_title"))
-                && self.body == value_text_or_empty(result.get("default_body"))
-        });
-        if !generated && (!self.title.is_empty() || !self.body.is_empty()) {
+        let title_manual = !self.title.is_empty()
+            && self.auto_title.as_deref() != Some(self.title.as_str());
+        let body_manual =
+            !self.body.is_empty() && self.auto_body.as_deref() != Some(self.body.as_str());
+        if title_manual || body_manual {
             let context = self.draft_context.take().unwrap_or_else(|| DraftContext {
                 repository: self.repo_info.as_ref().expect("can_compare").repository.clone(),
                 base: Some(Self::selected_remote_branch(&self.base)),
@@ -3562,11 +3573,18 @@ impl AppState {
             });
             self.swap_drafts.insert(
                 context,
-                (std::mem::take(&mut self.title), std::mem::take(&mut self.body)),
+                (
+                    std::mem::take(&mut self.title),
+                    std::mem::take(&mut self.body),
+                    title_manual,
+                    body_manual,
+                ),
             );
         }
         self.title.clear();
         self.body.clear();
+        self.auto_title = None;
+        self.auto_body = None;
         self.draft_context = None;
         self.saved_branches_pending.clear();
         self.hide_branch_suggestions();
@@ -3616,6 +3634,16 @@ impl AppState {
         })
     }
 
+    /// 用户编辑标题后，即使改回曾生成的文本也不再视为自动内容。
+    pub fn note_title_edited(&mut self) {
+        self.auto_title = None;
+    }
+
+    /// 用户编辑正文后，即使改回曾生成的文本也不再视为自动内容。
+    pub fn note_body_edited(&mut self) {
+        self.auto_body = None;
+    }
+
     /// `_compared`（desktop_gui.py:3154-3223）。
     pub fn compared(&mut self, result: &Value) -> Option<Job> {
         let repository = self
@@ -3647,20 +3675,46 @@ impl AppState {
             .get("online_only")
             .map(python_truthy)
             .unwrap_or(false);
-        if self.title.is_empty() && self.body.is_empty() && self.draft_context.is_none() {
-            if let Some((title, body)) = self.swap_drafts.remove(&context) {
-                self.title = title;
-                self.body = body;
-                self.draft_context = Some(context.clone());
+        if let Some((title, body, title_manual, body_manual)) =
+            self.swap_drafts.remove(&context)
+        {
+            self.title = title;
+            self.body = body;
+            self.auto_title = if !title_manual && !self.title.is_empty() {
+                Some(self.title.clone())
+            } else {
+                None
+            };
+            self.auto_body = if !body_manual && !self.body.is_empty() {
+                Some(self.body.clone())
+            } else {
+                None
+            };
+            self.draft_context = Some(context.clone());
+        }
+        // 按字段独立更新，避免已有标题阻止正文初始化，或旧为空草稿阻止
+        // 在线比较填充。字段改为其他内容即视为手写；清空后可重新自动填写。
+        if self.auto_title.as_deref() != Some(self.title.as_str()) {
+            self.auto_title = None;
+        }
+        if self.auto_body.as_deref() != Some(self.body.as_str()) {
+            self.auto_body = None;
+        }
+        if self.title.trim().is_empty() || self.auto_title.is_some() {
+            let generated = value_text_or_empty(result.get("default_title"));
+            if !generated.is_empty() {
+                self.title = generated.clone();
+                self.auto_title = Some(generated);
             }
         }
-        if self.draft_context.as_ref() != Some(&context)
-            && (!online_only || (self.title.trim().is_empty() && self.body.trim().is_empty()))
-        {
-            self.title = value_text_or_empty(result.get("default_title"));
-            self.body = value_text_or_empty(result.get("default_body"));
-            self.draft_context = Some(context);
+        if self.body.trim().is_empty() || self.auto_body.is_some() {
+            let generated = value_text_or_empty(result.get("default_body"));
+            if !generated.is_empty() {
+                self.body = generated.clone();
+                self.auto_body = Some(generated);
+            }
         }
+        self.draft_context = Some(context);
         self.file_items = result
             .get("files")
             .and_then(Value::as_array)
@@ -4531,6 +4585,8 @@ impl AppState {
         self.draft_context = None;
         self.title.clear();
         self.body.clear();
+        self.auto_title = None;
+        self.auto_body = None;
         // desktop_gui.py:3782：重置后立即按空后端记录重绘 Activity（含本地通知）。
         let empty = json!({"records": []});
         self.render_activity(&empty);

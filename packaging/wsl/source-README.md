@@ -1,6 +1,8 @@
-# Prtools · WSL/Linux x86-64
+# Prtools · 桌面版（WSL/Linux 与 Windows）
 
 ## 启动 / Run
+
+Windows：双击 `start-desktop.cmd` 启动原生 `Prtools.exe` 与 `prtools-worker.exe`，不依赖 WSL。
 
 在 WSL2（启用 WSLg）或 Linux 图形桌面的终端中进入本目录，运行：
 
@@ -29,6 +31,6 @@ cargo build --offline --locked --release -p prtools-gui -p prtools-worker
 ./target/release/prtools-gui
 ```
 
-根目录中的程序不会随构建自动替换。运行 `bash scripts/package-wsl-source.sh dist/new-package` 生成包含源码、程序、启动脚本与文档的新目录，目标路径必须尚不存在。独立集成测试、测试证书和本地设置不随包分发。
+根目录中的程序不会随构建自动替换。运行 `bash scripts/package-wsl-source.sh dist/new-package` 生成包含源码、Linux/Windows 程序、启动脚本与文档的新目录，目标路径必须尚不存在。Windows 产物需先放入 `target/release/Prtools.exe` 与 `target/release/prtools-worker.exe`。独立集成测试、测试证书和本地设置不随包分发。
 
 The root binaries are prebuilt. The build above writes to `target/release/`. To assemble a new package, use `bash scripts/package-wsl-source.sh dist/new-package` with a new directory name.

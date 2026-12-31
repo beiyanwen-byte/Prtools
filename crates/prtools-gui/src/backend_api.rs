@@ -625,6 +625,7 @@ fn execute_connect(
             || backend.load_branches(true),
             json!({"branches": [], "cache_state": "unavailable"}),
         )?;
+
         let workflow_file_count = branches
             .get("workflow_files")
             .and_then(Value::as_array)

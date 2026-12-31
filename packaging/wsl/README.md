@@ -1,12 +1,14 @@
 # Prtools（WSL/Linux 运行包）
 
-Rust 桌面版免安装单目录包，**无需安装 Python 或 Tk**。目录只包含：
+Rust 桌面版免安装目录，**无需安装 Python 或 Tk**。WSL/Linux 与 Windows 原生程序可放在同一目录，分别使用对应启动脚本。
 
 | 文件 | 说明 |
 |---|---|
 | `prtools-gui` | 桌面 GUI（eframe/egui 渲染，界面按 Python Tk `clam` 主题复刻，内嵌 Noto Sans CJK SC 字体） |
 | `prtools-worker` | 后台 JSON IPC worker（Token 只在 worker 进程内存与系统安全存储中） |
-| `start-desktop.sh` | 启动脚本（定位并启动同目录 `prtools-gui`） |
+| `start-desktop.sh` | WSL/Linux 启动脚本 |
+| `start-desktop.cmd` | Windows 启动脚本（定位并启动同目录原生 EXE） |
+| `Prtools.exe`、`prtools-worker.exe` | Windows 原生 GUI 与 Worker |
 | `docs/操作说明.md` | 完整操作说明 |
 | `README.md` | 本文件 |
 | `.gitignore` | 忽略本机偏好与日志 |
@@ -51,8 +53,7 @@ Wayland-only sessions keep their display settings.
 
 ## 已知限制
 
-- 当前仅提供 WSL/Linux 免安装包；Windows 原生 `Prtools.exe` / `prtools-worker.exe` /
-  `start-desktop.cmd` 须在 Windows 侧构建并实机验收，macOS 延后（取源码自行编译）。
+- Windows 原生 GUI/Worker 已构建并完成隔离启动验证；真实仓库与 macOS 尚未验证。
 - 凭据保存使用 Linux Secret Service（`secret-tool`）；不可用时仅本次会话使用，不会
   回退明文文件。
 - 诊断日志 `desktop.log`（UTC 时间戳）位于 `$XDG_STATE_HOME/GitHubPRDesk/`

@@ -495,6 +495,35 @@ impl DesktopBackendClient {
         let duration_ms = started.elapsed().as_millis() as u64;
         // 只记录 action / outcome / duration（desktop_client.py:32-50）。
         self.log.log_event(action, &outcome, Some(duration_ms));
+        let platform = if cfg!(windows) { "windows" } else { "unix" };
+        let mode = match &inner.mode {
+            Some(RouteMode::Wsl { .. }) => "wsl",
+            _ => "local",
+        };
+        let stage = match action {
+            "describe_repository" => "repo.identify",
+            "connect_repository" | "connect_saved_repository" => "repo.connect",
+            "load_branches" => "branch.cache.read",
+            "list_origin_branches" => "branch.remote.list",
+            "compare" => "github.compare",
+            "inspect" => "github.pr.inspect",
+            "fetch_remote" => "branch.fetch",
+            _ => "ipc.action",
+        };
+        let count = result.as_ref().ok().and_then(|value| {
+            value.get("branches").and_then(Value::as_array).map(Vec::len)
+                .or_else(|| value.get("origin_branches").and_then(Value::as_array).map(Vec::len))
+                .or_else(|| value.get("files").and_then(Value::as_array).map(Vec::len))
+        });
+        self.log.log_timing(prtools_common::TimingRecord::new(
+            platform,
+            mode,
+            stage,
+            None,
+            duration_ms,
+            &outcome,
+            count.map(|value| value as u64),
+        ));
         result
     }
 

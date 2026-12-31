@@ -72,6 +72,14 @@ impl DesktopBackend {
             "cache_state".to_string(),
             json!(self.branch_display.cache_state),
         );
+        map.insert(
+            "branch_count".to_string(),
+            json!(self.branch_display.branches.len()),
+        );
+        map.insert(
+            "cache_hit".to_string(),
+            json!(self.branch_display.cache_state == "readable" || self.branch_display.cache_state == "partial"),
+        );
         if let Some(files) = &self.branch_display.workflow_files {
             map.insert("workflow_files".to_string(), json!(files));
         }
@@ -128,7 +136,9 @@ impl DesktopBackend {
             &format!("Read {} branch names from origin.", names.len()),
         );
         Ok(json!({
-            "origin_branches": names,
+            "origin_branches": names.clone(),
+            "origin_branch_count": names.len(),
+            "cache_hit": false,
             "branches_fresh": self.fetched,
         }))
     }

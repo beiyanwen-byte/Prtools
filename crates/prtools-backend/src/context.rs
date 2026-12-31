@@ -455,7 +455,7 @@ fn file_stat(path: &Path) -> Result<FileStat, ()> {
         let mtime_ns = metadata
             .modified()
             .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         Ok((0, 0, metadata.len(), mtime_ns, 0))
