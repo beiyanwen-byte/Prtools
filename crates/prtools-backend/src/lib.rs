@@ -476,11 +476,12 @@ impl DesktopBackend {
 
     /// `_record`（desktop_backend.py:312-320）。
     pub(crate) fn record(&mut self, stage: &str, outcome: &str, detail: &str) {
+        let safe_detail = prtools_common::redact(detail, ACTIVITY_DETAIL_BUDGET);
         self.activity_records.push(ActivityRecord {
             time: support::clock_hms(),
             stage: stage.to_string(),
             outcome: outcome.to_string(),
-            detail: detail.to_string(),
+            detail: safe_detail,
         });
         if self.activity_records.len() > ACTIVITY_MAX_RECORDS {
             let excess = self.activity_records.len() - ACTIVITY_MAX_RECORDS;
@@ -786,6 +787,23 @@ mod tests {
         assert!(session_lost(&BackendError::new(ErrorCode::GithubAuthFailed)));
         assert!(session_lost(&BackendError::new(ErrorCode::GithubAuthRequired)));
         assert!(!session_lost(&BackendError::new(ErrorCode::GitRefsUnavailable)));
+    }
+
+    #[test]
+    fn record_redacts_tokens_and_url_credentials() {
+        let mut backend = DesktopBackend::new();
+        backend.record(
+            "connect",
+            "error",
+            "Bearer abcdefgh12345678 https://alice:s3cret@example.invalid/owner/repo",
+        );
+        let records = backend.activity();
+        let detail = records["records"][0]["detail"]
+            .as_str()
+            .expect("detail text");
+        assert!(!detail.contains("abcdefgh"));
+        assert!(!detail.contains("s3cret"));
+        assert!(!detail.contains("https://alice"));
     }
 
     #[test]

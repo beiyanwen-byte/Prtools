@@ -449,14 +449,18 @@ impl Default for DesktopBackendClient {
 
 impl DesktopBackendClient {
     /// 生产构造函数：同目录 `prtools-worker(.exe)`、当前平台路由、真实子进程传输、
-    /// 默认用户状态目录日志。
+    /// 可执行文件所在目录日志。
     pub fn new() -> Self {
         let is_windows = cfg!(windows);
+        let log_directory = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
         Self::with_parts(
             default_worker_path(is_windows),
             is_windows,
             Box::new(ProcessTransport),
-            crate::state_directory(),
+            log_directory,
         )
     }
 

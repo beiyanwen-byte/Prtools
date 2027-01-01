@@ -299,7 +299,7 @@ cd prtools-rust && cargo build && cargo test
 - `prtools/docs/` 三件套（`功能需求与规则.md`、`接口文档.md`、`操作说明.md`）
   已按 AC-N43 同步为 Rust 版：运行环境与启动脚本、WSL exec 路由、worker 二进制与
   逐行 IPC（非 UTF-8 → `invalid_request`、80 个固定错误码）、rustls 信任库语义、
-  `.preferences.json` 与日志位置、`cargo test --workspace` 测试入口；Windows exe
+  `.preferences.json` 与 `desktop.log` 均位于可执行程序所在目录；日志只含脱敏阶段、数量、耗时与固定结果码，`cargo test --workspace` 测试入口；Windows exe
   与 macOS 明确标注未构建/未验证。
 - 当前分支：`prtools-rust-release`（由 `prtools-rust` 切出；尚未 commit/push）。
 

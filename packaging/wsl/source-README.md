@@ -10,7 +10,7 @@ Windows：双击 `start-desktop.cmd` 启动原生 `Prtools.exe` 与 `prtools-wor
 ./start-desktop.sh
 ```
 
-若复制或解压时丢失执行权限，先运行 `chmod +x start-desktop.sh prtools-gui prtools-worker`。
+若复制或解压时丢失执行权限，先运行 `chmod +x start-desktop.sh prtools-gui prtools-worker`。设置保存在可执行程序所在目录的 `.preferences.json`，不是全局用户目录或状态目录。
 脚本会查找同目录的两个程序。路径有空格时请使用双引号。运行需要 Git 和系统图形库，无需安装 Rust、Python 或 Tk。
 
 Run the script in WSLg or a graphical Linux session. Keep both binaries beside the script. Git is required. To store credentials, install `libsecret-tools` and unlock a Secret Service keyring. Otherwise credentials are session-only.

@@ -9,7 +9,7 @@ Rust 桌面版免安装目录，**无需安装 Python 或 Tk**。WSL/Linux 与 W
 | `start-desktop.sh` | WSL/Linux 启动脚本 |
 | `start-desktop.cmd` | Windows 启动脚本（定位并启动同目录原生 EXE） |
 | `Prtools.exe`、`prtools-worker.exe` | Windows 原生 GUI 与 Worker |
-| `docs/操作说明.md` | 完整操作说明 |
+| `docs/操作说明.md` | 完整操作说明；设置放在可执行程序所在目录的 `.preferences.json`，不放全局用户目录。 |
 | `README.md` | 本文件 |
 | `.gitignore` | 忽略本机偏好与日志 |
 
