@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use prtools_gitops::refs::{direct, branch_rows, HEADS};
+use prtools_gitops::refs::{
+    branch_names_case_insensitive, branch_rows, direct, plan_case_insensitive_branches, HEADS,
+};
 use prtools_proto::{BackendError, ErrorCode, MAX_RESPONSE_CHARS};
 use serde_json::{json, Value};
 
@@ -106,7 +108,28 @@ impl DesktopBackend {
         } else {
             output.split('\n').collect()
         };
-        let online_heads = prtools_gitops::remote::read_origin_heads(&lines)?;
+        let mut online_heads = prtools_gitops::remote::read_origin_heads(&lines)?;
+        if branch_names_case_insensitive(&runner)? {
+            let local_heads: BTreeMap<String, String> = if self.fetched {
+                self.branches
+                    .iter()
+                    .map(|row| (row.name.clone(), row.sha.clone()))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+            let plan = match plan_case_insensitive_branches(&local_heads, &online_heads) {
+                Ok(plan) => plan,
+                Err(error) if error.code == ErrorCode::GitRefCaseConflict => {
+                    return Err(BackendError::with_message(
+                        ErrorCode::GitRefCaseConflict,
+                        crate::fetching::CASE_CONFLICT_MESSAGE,
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            online_heads = plan.remote_heads;
+        }
         self.online_heads = Some(online_heads.clone());
         let mut names: Vec<String> = online_heads.keys().cloned().collect();
         names.sort_by(|a, b| {

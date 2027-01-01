@@ -20,6 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use prtools_common::stage_timing::StageTimer;
 use prtools_proto::{BackendError, ErrorCode};
 
 use crate::fetch_failed_error;
@@ -118,6 +119,65 @@ impl GitOutput {
 /// `repo` 为 `git -C <repo>` 的目标（None → 不带 `-C`，供 `git credential fill`
 /// 一类以 cwd 定位的场景使用，属 secure lane）；`git_binary` 默认 `"git"`，
 /// 测试可注入替身（FX-6 桩预留）。
+/// 将 git 子命令映射为固定的脱敏阶段名；绝不记录参数值（分支名/路径/URL 等）。
+fn git_stage(args: &[&str]) -> &'static str {
+    let mut iter = args.iter().peekable();
+    let mut command = "";
+    while let Some(arg) = iter.next() {
+        if *arg == "-c" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        command = arg;
+        break;
+    }
+    match command {
+        "remote" => {
+            if args.windows(2).any(|pair| pair[0] == "remote" && pair[1] == "get-url") {
+                "git.remote_url"
+            } else {
+                "git.remote"
+            }
+        }
+        "rev-parse" => "git.rev_parse",
+        "for-each-ref" => {
+            if args
+                .iter()
+                .any(|arg| *arg == "--merged" || arg.starts_with("--merged="))
+            {
+                "git.refs.merged"
+            } else if args
+                .iter()
+                .any(|arg| *arg == "--contains" || arg.starts_with("--contains="))
+            {
+                "git.refs.contains"
+            } else if args.iter().any(|arg| arg.contains("creatordate")) {
+                "git.tags.dates"
+            } else {
+                "git.refs.list"
+            }
+        }
+        "ls-remote" => "git.ls_remote",
+        "fetch" => "git.fetch",
+        "push" => "git.push",
+        "cat-file" => "git.cat_file",
+        "show" => "git.show",
+        "log" => "git.log",
+        "rev-list" => "git.rev_list",
+        "branch" => "git.branch",
+        "version" => "git.version",
+        "ls-tree" => "git.ls_tree",
+        "symbolic-ref" => "git.symbolic_ref",
+        "update-ref" => "git.update_ref",
+        "config" => "git.config",
+        "credential" => "git.credential",
+        _ => "git.other",
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GitRunner {
     repo: Option<PathBuf>,
@@ -171,6 +231,7 @@ impl GitRunner {
         extra_env: &[(&str, &str)],
         stdin: Option<&str>,
     ) -> Result<GitOutput, BackendError> {
+        let timer = StageTimer::start(git_stage(args));
         let mut cmd = Command::new(&self.git_binary);
         if let Some(repo) = &self.repo {
             cmd.arg("-C").arg(repo);
@@ -189,7 +250,10 @@ impl GitRunner {
         }
         let mut child = match cmd.spawn() {
             Ok(child) => child,
-            Err(_) => return Err(BackendError::new(ErrorCode::GitUnavailable)),
+            Err(_) => {
+                timer.finish("git_unavailable", None, None);
+                return Err(BackendError::new(ErrorCode::GitUnavailable));
+            }
         };
         // stdin 写入线程（Python communicate 的等价物）：输入超过管道缓冲区时
         // 不会死锁；子进程提前退出时 write_all 得到 EPIPE，线程结束。
@@ -244,6 +308,7 @@ impl GitRunner {
             // Python TimeoutExpired：杀进程 → git_unavailable。
             let _ = child.kill();
             let _ = child.wait();
+            timer.finish("git_unavailable", None, None);
             return Err(BackendError::new(ErrorCode::GitUnavailable));
         }
         let code = child.wait().ok().and_then(|status| status.code()).unwrap_or(-1);
@@ -251,6 +316,15 @@ impl GitRunner {
         // 继承管道导致的病态挂起（线程泄漏但主流程不挂，Python 同样无此防御）。
         let stdout = rx_out.recv_timeout(READER_GRACE).unwrap_or_default();
         let has_stderr = rx_err.recv_timeout(READER_GRACE).unwrap_or(false);
+        let outcome = if code != 0 {
+            "git_failed"
+        } else if has_stderr {
+            "git_stderr"
+        } else {
+            "ok"
+        };
+        let line_count = stdout.lines().count() as u64;
+        timer.finish(outcome, Some(line_count), None);
         Ok(GitOutput {
             code,
             stdout,
@@ -589,4 +663,49 @@ mod tests {
         let stubbed = runner.with_git_binary("/usr/bin/git-stub");
         assert_eq!(stubbed.git_binary(), "/usr/bin/git-stub");
     }
+    #[test]
+    fn git_stage_names_are_fixed_and_ignore_private_arguments() {
+        assert_eq!(git_stage(&["remote", "get-url", "origin"]), "git.remote_url");
+        assert_eq!(git_stage(&["rev-parse", "--show-toplevel"]), "git.rev_parse");
+        assert_eq!(
+            git_stage(&["for-each-ref", "--merged=secret-branch", "--format=x", "refs/tags"]),
+            "git.refs.merged"
+        );
+        assert_eq!(
+            git_stage(&["-c", "core.commitGraph=false", "for-each-ref", "refs/heads"]),
+            "git.refs.list"
+        );
+        assert_eq!(
+            git_stage(&["for-each-ref", "--contains=abc", "refs/heads"]),
+            "git.refs.contains"
+        );
+        assert_eq!(git_stage(&["ls-remote", "--heads", "origin"]), "git.ls_remote");
+        assert_eq!(
+            git_stage(&["-c", "core.hooksPath=/tmp/private", "fetch", "origin"]),
+            "git.fetch"
+        );
+        assert_eq!(git_stage(&["unknown", "x"]), "git.other");
+    }
+
+    #[test]
+    fn run_capture_records_fixed_git_stage_timing() {
+        prtools_common::stage_timing::start_collection();
+        let runner = GitRunner::new_standalone();
+        let result = runner.run_capture(
+            &["version"],
+            None,
+            TIMEOUT_LOCAL,
+            &[],
+            None,
+        );
+        let records = prtools_common::stage_timing::take_collection();
+        assert!(result.is_ok(), "git version should run");
+        let Some(record) = records.iter().find(|item| item.stage == "git.version") else {
+            panic!("git.version timing");
+        };
+        assert_eq!(record.outcome, "ok");
+        assert!(record.count.is_some());
+        assert!(record.duration_ms < 60_000);
+    }
+
 }

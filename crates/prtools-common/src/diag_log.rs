@@ -74,19 +74,34 @@ impl DiagLog {
     /// 只记录脱敏阶段耗时：平台/本地模式固定标识、阶段、缓存命中、数量和固定结果码。
     /// 不接收路径、仓库名、分支名、URL、响应正文或凭据。
     pub fn log_timing(&self, timing: TimingRecord) {
-        let platform = if timing.platform == "windows" { "win" } else { "unix" };
-        let mode = if timing.mode == "wsl" { "wsl" } else { "local" };
-        let cache = match timing.cache_hit {
-            Some(true) => "cache=hit",
-            Some(false) => "cache=miss",
-            None => "cache=na",
-        };
-        let count = timing.count.map(|value| format!(" count={value}")).unwrap_or_default();
-        let detail = format!(
-            "platform={platform} mode={mode} stage={} {cache}{count}", timing.stage,
+        let detail = timing_detail(&timing);
+        let lines = format!(
+            "{}\n{}\n",
+            timing_line("timing", timing.outcome, Some(timing.duration_ms)),
+            timing_line(&detail, timing.outcome, Some(timing.duration_ms)),
         );
-        let _ = self.write_event("timing", timing.outcome, Some(timing.duration_ms));
-        let _ = self.write_event(detail.as_str(), timing.outcome, Some(timing.duration_ms));
+        let _ = self.append_lines(&lines);
+    }
+
+    /// 批量写入脱敏子阶段计时（每条一行 `platform=... stage=...`）。
+    ///
+    /// 只写明细行，不重复写通用 `timing` 头；一次打开/追加以减少 Windows
+    /// 文件系统开销。
+    pub fn log_timings(&self, timings: &[TimingRecord<'_>]) {
+        if timings.is_empty() {
+            return;
+        }
+        let mut lines = String::new();
+        for timing in timings {
+            let detail = timing_detail(timing);
+            lines.push_str(&timing_line(
+                &detail,
+                timing.outcome,
+                Some(timing.duration_ms),
+            ));
+            lines.push('\n');
+        }
+        let _ = self.append_lines(&lines);
     }
 
     fn write_event(
@@ -95,6 +110,11 @@ impl DiagLog {
         outcome: &str,
         duration_ms: Option<u64>,
     ) -> std::io::Result<()> {
+        let line = format!("{}\n", timing_line(action, outcome, duration_ms));
+        self.append_lines(&line)
+    }
+
+    fn append_lines(&self, lines: &str) -> std::io::Result<()> {
         fs::create_dir_all(&self.directory)?;
         let path = self.directory.join(LOG_FILE);
         if path.exists()
@@ -103,12 +123,33 @@ impl DiagLog {
             // os.replace 语义：目标存在则覆盖（desktop_client.py:43）
             let _ = fs::rename(&path, self.directory.join(ROTATED_FILE));
         }
-        let line = match duration_ms {
-            Some(ms) => format!("{}\t{}\t{}\t{}ms\n", utc_timestamp(), action, outcome, ms),
-            None => format!("{}\t{}\t{}\n", utc_timestamp(), action, outcome),
-        };
         let mut file = fs::OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(line.as_bytes())
+        file.write_all(lines.as_bytes())
+    }
+}
+
+fn timing_detail(timing: &TimingRecord<'_>) -> String {
+    let platform = if timing.platform == "windows" { "win" } else { "unix" };
+    let mode = if timing.mode == "wsl" { "wsl" } else { "local" };
+    let cache = match timing.cache_hit {
+        Some(true) => "cache=hit",
+        Some(false) => "cache=miss",
+        None => "cache=na",
+    };
+    let count = timing
+        .count
+        .map(|value| format!(" count={value}"))
+        .unwrap_or_default();
+    format!(
+        "platform={platform} mode={mode} stage={} {cache}{count}",
+        timing.stage
+    )
+}
+
+fn timing_line(action: &str, outcome: &str, duration_ms: Option<u64>) -> String {
+    match duration_ms {
+        Some(ms) => format!("{}\t{}\t{}\t{}ms", utc_timestamp(), action, outcome, ms),
+        None => format!("{}\t{}\t{}", utc_timestamp(), action, outcome),
     }
 }
 
@@ -205,6 +246,46 @@ mod tests {
         assert!(!text.contains("C:\\"));
         assert!(!text.contains("github.com"));
         assert!(!text.contains("ghp_"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn batch_timing_writes_only_detail_lines_without_private_values() {
+        let dir = temp_dir("batch-timing");
+        let log = DiagLog::new(&dir);
+        log.log_timings(&[
+            TimingRecord::new(
+                "windows",
+                "local",
+                "repo.checkout_identity",
+                None,
+                120,
+                "ok",
+                Some(2),
+            ),
+            TimingRecord::new(
+                "windows",
+                "local",
+                "git.refs.read",
+                None,
+                340,
+                "git_refs_unavailable",
+                Some(936),
+            ),
+        ]);
+        let Ok(text) = fs::read_to_string(dir.join(LOG_FILE)) else {
+            panic!("read batch timing");
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("platform=win mode=local stage=repo.checkout_identity"));
+        assert!(lines[0].contains("count=2"));
+        assert!(lines[0].ends_with("120ms"));
+        assert!(lines[1].contains("stage=git.refs.read"));
+        assert!(lines[1].contains("git_refs_unavailable"));
+        assert!(!text.contains("C:\\"));
+        assert!(!text.contains("github.com"));
+        assert!(!text.contains("main"));
         fs::remove_dir_all(&dir).ok();
     }
 

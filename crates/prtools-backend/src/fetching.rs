@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use prtools_common::stage_timing::StageTimer;
 use prtools_gitops::refs::{direct, HEADS, TAGS};
 use prtools_proto::{BackendError, ErrorCode, MAX_RESPONSE_CHARS};
 use serde_json::{json, Value};
@@ -13,8 +14,8 @@ use serde_json::{json, Value};
 use crate::support;
 use crate::{session_lost, DesktopBackend};
 
-/// 大小写冲突的固定双语文案（desktop_backend.py:1088-1090）。
-const CASE_CONFLICT_MESSAGE: &str = "本地分支缓存中有仅大小写不同的名称，可能导致同步失败。创建 Tag 可单独核对 GitHub 分支。 / Case-colliding branch names in cache. Create tag can verify a branch online.";
+/// 大小写冲突的固定双语文案（大小写不敏感文件系统阻止同步时使用）。
+pub(crate) const CASE_CONFLICT_MESSAGE: &str = "当前系统分支名不区分大小写（例如 Windows）：本地缓存中存在仅大小写不同且指向不同提交的分支，无法安全同步。请先重命名或删除其中一个分支；创建 Tag 可单独核对 GitHub 分支。 / Branch names are case-insensitive on this system (for example Windows): cached branches differing only by case point to different commits, so sync is blocked. Rename or remove one branch; create tag can verify a branch online.";
 /// 同步失败的固定文案（desktop_backend.py:1094-1096）。
 const SYNC_FAILED_MESSAGE: &str =
     "Git could not safely synchronize origin refs. Check origin access and ref conflicts, then retry.";
@@ -74,6 +75,13 @@ impl DesktopBackend {
                 self.freeze_branches = true;
                 if include_tags {
                     self.freeze_tags = true;
+                }
+                if error.code == ErrorCode::GitRefCaseConflict {
+                    self.record("fetch", "error", CASE_CONFLICT_MESSAGE);
+                    return Err(BackendError::with_message(
+                        ErrorCode::GitRefCaseConflict,
+                        CASE_CONFLICT_MESSAGE,
+                    ));
                 }
                 let names: Vec<&str> = self
                     .branch_display
@@ -246,6 +254,14 @@ impl DesktopBackend {
         };
         let runner = self.repo_runner();
         let credential = self.manual_credential();
-        prtools_gitops::fetch::staged_sync(&runner, &options, credential.as_ref())
+        let timer = StageTimer::start("repo.staged_sync");
+        let result = prtools_gitops::fetch::staged_sync(&runner, &options, credential.as_ref());
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(error) if error.code == ErrorCode::GitRefCaseConflict => "git_ref_case_conflict",
+            Err(_) => "failed",
+        };
+        timer.finish(outcome, None, None);
+        result
     }
 }

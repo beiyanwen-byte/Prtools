@@ -65,6 +65,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use prtools_common::stage_timing::StageTimer;
 use prtools_github::{ApiError, GitHubAPI};
 use prtools_gitops::git::GitRunner;
 use prtools_gitops::refs::{CheckoutIdentity, RefMap, HEADS, TAGS};
@@ -618,6 +619,13 @@ impl DesktopBackend {
 
     /// `_check_checkout`（desktop_backend.py:565-577）。
     pub(crate) fn check_checkout(&mut self) -> Result<(), BackendError> {
+        let timer = StageTimer::start("repo.check_checkout");
+        let result = self.check_checkout_inner();
+        timer.finish_result(&result, |_| "failed", None, None);
+        result
+    }
+
+    fn check_checkout_inner(&mut self) -> Result<(), BackendError> {
         if self.checkout.is_none() || self.token.is_none() || self.login.is_none() {
             return Err(BackendError::with_message(
                 ErrorCode::GithubAuthRequired,
@@ -651,12 +659,22 @@ impl DesktopBackend {
 
     /// `_checkout_identity`（desktop_backend.py:548-563；gitops 实现）。
     pub(crate) fn checkout_identity(&self, path: &Path) -> Result<CheckoutIdentity, BackendError> {
+        let timer = StageTimer::start("repo.checkout_identity");
         let runner = self.runner_for(path);
-        prtools_gitops::refs::checkout_identity(&runner, path)
+        let result = prtools_gitops::refs::checkout_identity(&runner, path);
+        timer.finish_result(&result, |_| "failed", None, None);
+        result
     }
 
     /// `_observe`（desktop_backend.py:659-684）。
     pub(crate) fn observe(&mut self, require: Require) -> Result<(Option<RefMap>, Option<RefMap>), BackendError> {
+        let timer = StageTimer::start("repo.observe");
+        let result = self.observe_inner(require);
+        timer.finish_result(&result, |_| "failed", None, None);
+        result
+    }
+
+    fn observe_inner(&mut self, require: Require) -> Result<(Option<RefMap>, Option<RefMap>), BackendError> {
         self.check_checkout()?;
         let runner = self.repo_runner();
         let refs: (Option<RefMap>, Option<RefMap>) =
@@ -694,25 +712,35 @@ impl DesktopBackend {
 
     /// `_branch_fresh`（desktop_backend.py:686-689）。
     pub(crate) fn branch_fresh(&mut self) -> Result<bool, BackendError> {
-        if !self.fetched || self.verified_heads.is_none() {
-            return Ok(false);
-        }
-        let observed = self.observe(Require::Branches)?;
-        Ok(observed.0 == self.verified_heads && self.fetched)
+        let timer = StageTimer::start("repo.branch_fresh");
+        let result = (|| {
+            if !self.fetched || self.verified_heads.is_none() {
+                return Ok(false);
+            }
+            let observed = self.observe(Require::Branches)?;
+            Ok(observed.0 == self.verified_heads && self.fetched)
+        })();
+        timer.finish_result(&result, |_| "failed", None, None);
+        result
     }
 
     /// `_workflow_files`（desktop_backend.py:691-712；gitops 实现）。
     pub(crate) fn workflow_files_for(&self, heads: &BTreeMap<String, String>) -> Vec<String> {
+        let timer = StageTimer::start("repo.workflow_files");
         let default_branch = self
             .repository_info
             .as_ref()
             .and_then(|info| info.get("default_branch"))
             .and_then(Value::as_str);
-        let runner = match &self.repository_path {
-            Some(path) => self.runner_for(path),
-            None => return Vec::new(),
+        let files = match &self.repository_path {
+            Some(path) => {
+                let runner = self.runner_for(path);
+                prtools_gitops::tags::workflow_files(&runner, heads, default_branch)
+            }
+            None => Vec::new(),
         };
-        prtools_gitops::tags::workflow_files(&runner, heads, default_branch)
+        timer.finish("ok", Some(files.len() as u64), None);
+        files
     }
 
     /// `_require_tag_workflow`（desktop_backend.py:713-717）。

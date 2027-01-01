@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use prtools_common::redact;
+use prtools_common::stage_timing::StageTimer;
 use prtools_proto::ErrorCode as EC;
 use serde_json::{json, Value};
 
@@ -224,6 +225,47 @@ impl std::fmt::Debug for GitHubAPI {
     }
 }
 
+/// 固定 HTTP 阶段名（只按方法与路径形状归类，绝不记录仓库/分支/查询值）。
+fn api_stage(method: &str, path: &str) -> &'static str {
+    if path == "/user" {
+        return "api.http.identity";
+    }
+    if path.starts_with("/repos/") {
+        if path.contains("/compare/") {
+            return "api.http.compare";
+        }
+        if path.contains("/matching-refs/") {
+            return "api.http.branch_tips";
+        }
+        if path.contains("/actions/runs") {
+            return if method == "GET" {
+                "api.http.workflow_runs"
+            } else {
+                "api.http.workflow_write"
+            };
+        }
+        if path.contains("/pulls") {
+            return if method == "GET" {
+                "api.http.pr_list"
+            } else {
+                "api.http.pr_write"
+            };
+        }
+        if path.contains("/git/") {
+            return if method == "GET" {
+                "api.http.git_read"
+            } else {
+                "api.http.git_write"
+            };
+        }
+        if path.trim_matches('/').split('/').count() == 3 {
+            return "api.http.repository_metadata";
+        }
+        return "api.http.repo_other";
+    }
+    "api.http.other"
+}
+
 impl GitHubAPI {
     /// 默认 origin `https://api.github.com` + 真实 HTTP 传输。
     pub fn new(token: &str) -> Result<Self, ApiError> {
@@ -332,7 +374,14 @@ impl GitHubAPI {
             timeout,
             max_response_bytes: MAX_RESPONSE_BYTES,
         };
-        match self.transport.request(transport_request) {
+        let timer = StageTimer::start(api_stage(method, path));
+        let transport_result = self.transport.request(transport_request);
+        timer.finish(
+            if transport_result.is_ok() { "ok" } else { "api_error" },
+            None,
+            None,
+        );
+        match transport_result {
             Ok(success) => {
                 let payload = parse_json_body(&success.body).map_err(|error| {
                     // Python：读响应失败的 APIError 在写模式下归入写入不确定

@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use prtools_common::stage_timing::StageTimer;
 use prtools_github::ApiError;
 use prtools_gitops::git::{build_git_env, TIMEOUT_LOCAL};
 use prtools_gitops::origin::{repository_from_remote, unquote};
@@ -411,13 +412,16 @@ impl DesktopBackend {
 
 /// `Path(path).expanduser().resolve(strict=True)` 的等价物。
 fn resolve_strict(path: &str) -> Result<PathBuf, BackendError> {
+    let timer = StageTimer::start("fs.resolve_path");
     let expanded = support::expanduser(path);
-    std::fs::canonicalize(&expanded).map_err(|_| {
+    let result = std::fs::canonicalize(&expanded).map_err(|_| {
         BackendError::with_message(
             ErrorCode::GitRepositoryInvalid,
             "The selected folder is not available.",
         )
-    })
+    });
+    timer.finish_result(&result, |_| "failed", None, None);
+    result
 }
 
 /// Python `Path(value).resolve()`（非严格）：存在则规范化，否则按原样。
@@ -435,6 +439,13 @@ pub(crate) fn eq_casefold(left: &str, right: &str) -> bool {
 /// 通过 git 配置的凭据 helper 获取 token（绝不直接读取其存储后端）。
 /// 超时/不可用/缺失分别映射固定错误码；子进程输出绝不保留。
 fn credential_for_https_url(credential_url: &str) -> Result<String, BackendError> {
+    let timer = StageTimer::start("cred.git_fill");
+    let result = credential_for_https_url_inner(credential_url);
+    timer.finish_result(&result, |_| "failed", None, None);
+    result
+}
+
+fn credential_for_https_url_inner(credential_url: &str) -> Result<String, BackendError> {
     // 固定 HTTPS host 校验（desktop_backend.py:220-223）。
     let path = match credential_url.strip_prefix("https://github.com/") {
         Some(path) => path,

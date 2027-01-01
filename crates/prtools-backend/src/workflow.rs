@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use prtools_common::stage_timing::StageTimer;
 use prtools_github::ApiError;
 use prtools_proto::{BackendError, ErrorCode};
 use serde_json::{json, Value};
@@ -30,12 +31,14 @@ impl DesktopBackend {
         self.check_checkout()?;
         let runner = self.repo_runner();
         let credential = self.manual_credential();
+        let timer = StageTimer::start("tag.origin_targets");
         let result = prtools_gitops::tags::origin_tag_targets_with_heads(
             &runner,
             credential.as_ref(),
             names_only,
             include_heads,
         );
+        timer.finish_result(&result, |_| "failed", None, None);
         match result {
             Ok(value) => {
                 self.check_checkout()?;

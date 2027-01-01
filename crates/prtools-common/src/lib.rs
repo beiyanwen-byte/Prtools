@@ -2,12 +2,14 @@
 //!
 //! - [`redact`]：凭据脱敏 + 截断（对齐 prtools/app/github_api.py `redact_text`）
 //! - [`diag_log`]：256KB 轮换的诊断日志（对齐 prtools/app/desktop_client.py `_log_event`）
+//! - [`stage_timing`]：仅 worker 请求期间启用的脱敏子阶段计时
 //! - [`wsl`]：`//wsl.localhost/...` / `//wsl$/...` 路径解析（对齐 `_WSL_PATH_RE`）
 //!
 //! 本 crate 故意零外部依赖（std only）。
 
 pub mod diag_log;
 pub mod redact;
+pub mod stage_timing;
 pub mod wsl;
 
 pub use diag_log::{log_event, DiagLog, TimingRecord, LOG_MAX_BYTES};

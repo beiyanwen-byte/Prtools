@@ -7,5 +7,6 @@ description = "Line-oriented JSON IPC worker for the Prtools Rust rewrite (L4): 
 
 [dependencies]
 prtools-proto = { path = "../prtools-proto" }
+prtools-common = { path = "../prtools-common" }
 prtools-backend = { path = "../prtools-backend" }
 serde_json = "1"

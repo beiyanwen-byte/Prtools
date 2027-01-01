@@ -43,7 +43,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use prtools_common::DiagLog;
+use prtools_common::{DiagLog, TimingRecord};
 use prtools_gitops::wsl::{
     parse_wslpath_output, route_command, same_mode, wsl_worker_argv, wslpath_argv, RouteCommand,
     RouteMode,
@@ -138,11 +138,27 @@ fn native_command(argv: &[String]) -> io::Result<Command> {
     };
     let mut command = Command::new(program);
     command.args(args);
+    // worker 通过环境变量启用脱敏子阶段耗时收集，保持请求/响应 wire 字段不变。
+    command.env("PRTOOLS_STAGE_TIMINGS", "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // 隐藏 wsl.exe / worker 控制台窗口（desktop_client.py:64-70；ENV-06）。
         command.creation_flags(CREATE_NO_WINDOW);
+        // WSL 不默认转发 Windows 环境变量；显式声明转发 timing 开关。
+        let entry = "PRTOOLS_STAGE_TIMINGS/w";
+        let existing = std::env::var("WSLENV").unwrap_or_default();
+        let combined = if existing.is_empty() {
+            entry.to_string()
+        } else if existing
+            .split(':')
+            .any(|part| part.starts_with("PRTOOLS_STAGE_TIMINGS"))
+        {
+            existing
+        } else {
+            format!("{existing}:{entry}")
+        };
+        command.env("WSLENV", combined);
     }
     Ok(command)
 }
@@ -261,12 +277,90 @@ struct WorkerCommand {
     repository_path: Option<String>,
 }
 
+/// worker 随响应返回的脱敏子阶段耗时（仅固定标识与数值）。
+#[derive(Debug, Clone)]
+struct OwnedStageTiming {
+    stage: String,
+    outcome: String,
+    cache_hit: Option<bool>,
+    duration_ms: u64,
+    count: Option<u64>,
+}
+
+const MAX_STAGE_TIMINGS: usize = 256;
+
+fn safe_stage_token(value: &str) -> bool {
+    value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'.')
+        && value.contains('.')
+        && ["git.", "repo.", "fs.", "tag.", "cred.", "api."]
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+}
+
+fn safe_outcome_token(value: &str) -> bool {
+    matches!(
+        value,
+        "ok"
+            | "failed"
+            | "unsupported"
+            | "partial"
+            | "unverified"
+            | "unavailable"
+            | "git_failed"
+            | "git_stderr"
+            | "git_unavailable"
+            | "git_ref_case_conflict"
+            | "api_error"
+    )
+}
+
+/// 从响应 envelope 取出内部 `_timings` 并移除，防止进入业务数据。
+/// 只接受固定阶段/结果字符集与数值字段；非法条目静默丢弃。
+fn extract_stage_timings(response: &mut Value) -> Vec<OwnedStageTiming> {
+    let Some(object) = response.as_object_mut() else {
+        return Vec::new();
+    };
+    let Some(Value::Array(items)) = object.remove("_timings") else {
+        return Vec::new();
+    };
+    let mut timings = Vec::new();
+    for item in items.into_iter().take(MAX_STAGE_TIMINGS) {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let Some(stage) = object.get("stage").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(outcome) = object.get("outcome").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(duration_ms) = object.get("duration_ms").and_then(Value::as_u64) else {
+            continue;
+        };
+        if !safe_stage_token(stage) || !safe_outcome_token(outcome) {
+            continue;
+        }
+        timings.push(OwnedStageTiming {
+            stage: stage.to_string(),
+            outcome: outcome.to_string(),
+            cache_hit: object.get("cache_hit").and_then(Value::as_bool),
+            duration_ms,
+            count: object.get("count").and_then(Value::as_u64),
+        });
+    }
+    timings
+}
+
 /// 客户端内部状态（受 `Mutex` 保护，对齐 Python `_lock`）。
 struct ClientInner {
     transport: Box<dyn WorkerTransport>,
     process: Option<Box<dyn WorkerProcess>>,
     mode: Option<RouteMode>,
     wsl_repo_path: Option<String>,
+    pending_stage_timings: Vec<OwnedStageTiming>,
 }
 
 impl ClientInner {
@@ -477,6 +571,7 @@ impl DesktopBackendClient {
                 process: None,
                 mode: None,
                 wsl_repo_path: None,
+                pending_stage_timings: Vec::new(),
             }),
             worker_path: worker_path.into(),
             is_windows,
@@ -512,6 +607,16 @@ impl DesktopBackendClient {
             "compare" => "github.compare",
             "inspect" => "github.pr.inspect",
             "fetch_remote" => "branch.fetch",
+            "list_branch_tags" => "tag.list",
+            "reachable_tags" => "tag.reachable",
+            "tag_branch_associations" => "tag.associations",
+            "list_workflow_tag_runs" => "workflow.runs",
+            "workflow_run_approvals" | "workflow_run_jobs" => "workflow.run",
+            "prepare_online_tag" => "tag.prepare",
+            "suggest_tag_name" => "tag.suggest",
+            "create_remote_tag" => "tag.create",
+            "load_settings" => "settings.load",
+            "save_settings" => "settings.save",
             _ => "ipc.action",
         };
         let count = result.as_ref().ok().and_then(|value| {
@@ -519,7 +624,7 @@ impl DesktopBackendClient {
                 .or_else(|| value.get("origin_branches").and_then(Value::as_array).map(Vec::len))
                 .or_else(|| value.get("files").and_then(Value::as_array).map(Vec::len))
         });
-        self.log.log_timing(prtools_common::TimingRecord::new(
+        self.log.log_timing(TimingRecord::new(
             platform,
             mode,
             stage,
@@ -528,6 +633,24 @@ impl DesktopBackendClient {
             &outcome,
             count.map(|value| value as u64),
         ));
+        let stage_timings = std::mem::take(&mut inner.pending_stage_timings);
+        if !stage_timings.is_empty() {
+            let records: Vec<TimingRecord<'_>> = stage_timings
+                .iter()
+                .map(|timing| {
+                    TimingRecord::new(
+                        platform,
+                        mode,
+                        timing.stage.as_str(),
+                        timing.cache_hit,
+                        timing.duration_ms,
+                        timing.outcome.as_str(),
+                        timing.count,
+                    )
+                })
+                .collect();
+            self.log.log_timings(&records);
+        }
         result
     }
 
@@ -537,6 +660,7 @@ impl DesktopBackendClient {
         action: &str,
         fields: Value,
     ) -> Result<Value, ClientError> {
+        inner.pending_stage_timings.clear();
         let mut fields_map = match fields {
             Value::Object(map) => map,
             _ => Map::new(),
@@ -596,7 +720,7 @@ impl DesktopBackendClient {
         let line = inner.exchange(&encoded, &self.log)?;
         // desktop_client.py:178-191：非法 JSON → 关闭 worker + invalid response；
         // 其余情况保留 worker 并按 envelope 语义返回或透传错误码/文案。
-        let response: Value = match serde_json::from_str(&line) {
+        let mut response: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(_) => {
                 inner.close(&self.log);
@@ -605,6 +729,7 @@ impl DesktopBackendClient {
                 ));
             }
         };
+        inner.pending_stage_timings = extract_stage_timings(&mut response);
         let object = response.as_object();
         let ok = object
             .and_then(|map| map.get("ok"))

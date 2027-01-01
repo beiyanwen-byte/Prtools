@@ -17,6 +17,7 @@ crates/prtools-common/Cargo.toml
 crates/prtools-common/src/diag_log.rs
 crates/prtools-common/src/lib.rs
 crates/prtools-common/src/redact.rs
+crates/prtools-common/src/stage_timing.rs
 crates/prtools-common/src/wsl.rs
 crates/prtools-github/Cargo.toml
 crates/prtools-github/src/api.rs

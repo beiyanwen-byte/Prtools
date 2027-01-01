@@ -11,7 +11,9 @@ use prtools_proto::{BackendError, ErrorCode};
 use crate::fetch::{fetch_output, ManualCredential};
 use crate::git::{GitRunner, TIMEOUT_LS_REMOTE_HEADS};
 use crate::ref_error;
-use crate::refs::{is_sha, ref_name_valid, ZERO};
+use crate::refs::{
+    branch_names_case_insensitive, is_sha, plan_case_insensitive_branches, ref_name_valid, ZERO,
+};
 
 /// 解析 `ls-remote --heads` 的行（`_read_origin_heads`）。
 ///
@@ -72,7 +74,11 @@ pub fn list_origin_branches(
     } else {
         output.split('\n').collect()
     };
-    let online_heads = read_origin_heads(&lines)?;
+    let mut online_heads = read_origin_heads(&lines)?;
+    if branch_names_case_insensitive(runner)? {
+        let local_heads = fetched_heads.cloned().unwrap_or_default();
+        online_heads = plan_case_insensitive_branches(&local_heads, &online_heads)?.remote_heads;
+    }
     let mut names: Vec<String> = online_heads.keys().cloned().collect();
     names.sort_by(|a, b| {
         a.to_lowercase()

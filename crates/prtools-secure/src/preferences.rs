@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use prtools_common::stage_timing::StageTimer;
 use prtools_proto::ErrorCode;
 
 /// 偏好文件值（`serde_json::Value` 别名，供 crate 外公共 API 使用）。
@@ -995,8 +996,10 @@ fn read_raw(
 
 /// 读取并校验偏好文件（preferences_store.py:330-333）。
 pub fn read_preferences(path: &Path) -> Result<serde_json::Value, PreferencesError> {
-    let (_, value) = read_raw(path, false)?;
-    Ok(value)
+    let timer = StageTimer::start("fs.preferences.read");
+    let result = read_raw(path, false).map(|(_, value)| value);
+    timer.finish_result(&result, |_| "failed", None, None);
+    result
 }
 
 /// 读取公开 client ID（preferences_store.py:336-344）；不读环境变量/遗留文件。
@@ -1202,6 +1205,18 @@ fn write_atomic(
 /// 文件锁 → 读取现有文件 → only_if_missing 过滤 → 合并/校验 → 同目录临时文件
 /// 写入 + fsync → 冲突检测 → 原子替换；任何失败旧文件不被替换。
 pub fn save_preferences(
+    changes: &serde_json::Value,
+    path: &Path,
+    merge: bool,
+    only_if_missing: bool,
+) -> Result<(), PreferencesError> {
+    let timer = StageTimer::start("fs.preferences.write");
+    let result = save_preferences_inner(changes, path, merge, only_if_missing);
+    timer.finish_result(&result, |_| "failed", None, None);
+    result
+}
+
+fn save_preferences_inner(
     changes: &serde_json::Value,
     path: &Path,
     merge: bool,

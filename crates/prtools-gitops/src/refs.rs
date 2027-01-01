@@ -5,11 +5,11 @@
 //! `_direct`（:650-653）、`_branch_rows`（:655-657）、`_checkout_identity`
 //! （:548-563）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use prtools_proto::BackendError;
+use prtools_proto::{BackendError, ErrorCode};
 
 use crate::git::{GitRunner, TIMEOUT_LOCAL};
 use crate::ref_error;
@@ -158,6 +158,121 @@ pub fn direct(refs_map: &RefMap, namespace: &str) -> BTreeMap<String, String> {
 pub struct BranchRow {
     pub name: String,
     pub sha: String,
+}
+
+/// 当前系统的 Git 工作区是否按大小写不敏感处理分支名。
+///
+/// Windows 原生构建始终启用（即使仓库配置缺失）；其他系统按
+/// `core.ignorecase=true` 判定，便于在 Linux/macOS 上测试与模拟 Windows 行为。
+pub fn branch_names_case_insensitive(runner: &GitRunner) -> Result<bool, BackendError> {
+    if cfg!(windows) {
+        return Ok(true);
+    }
+    let result = runner.local(
+        &["config", "--type=bool", "--get", "core.ignorecase"],
+        TIMEOUT_LOCAL,
+        None,
+    )?;
+    let value = result.stdout().trim();
+    if result.code() == 1 && value.is_empty() && !result.has_stderr() {
+        return Ok(false);
+    }
+    if result.code() != 0 || result.has_stderr() {
+        return Err(ref_error());
+    }
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ref_error()),
+    }
+}
+
+/// 大小写不敏感文件系统上的分支折叠计划。
+///
+/// - `local_aliases`：每个本地跟踪分支名 → 该大小写组的规范名（用于移除重复项）；
+/// - `remote_heads`：规范名 → 远端 OID（已按大小写折叠并去重）；
+/// - `remote_fetch`：`(远端分支名, 规范名)`，每个大小写组只抓取一次。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CaseInsensitiveBranchPlan {
+    pub local_aliases: BTreeMap<String, String>,
+    pub remote_heads: BTreeMap<String, String>,
+    pub remote_fetch: Vec<(String, String)>,
+}
+
+fn casefold_branch_groups(
+    heads: &BTreeMap<String, String>,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (name, sha) in heads {
+        groups
+            .entry(name.to_lowercase())
+            .or_default()
+            .push((name.clone(), sha.clone()));
+    }
+    groups
+}
+
+fn ensure_same_commit_per_casefold(
+    groups: &BTreeMap<String, Vec<(String, String)>>,
+) -> Result<(), BackendError> {
+    for entries in groups.values() {
+        if entries.len() > 1 {
+            let first = &entries[0].1;
+            if entries.iter().any(|(_, sha)| sha != first) {
+                return Err(BackendError::new(ErrorCode::GitRefCaseConflict));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 计算大小写不敏感分支同步/列表计划。
+///
+/// 同一大小写组内 OID 相同 → 折叠并去重；OID 不同 → 返回
+/// [`ErrorCode::GitRefCaseConflict`] 阻止同步。组内规范名优先沿用本地已有
+/// 名称（避免在大小写不敏感文件系统上无故改大小写），本地不存在时取远端
+/// 名称中字典序最小者。
+pub fn plan_case_insensitive_branches(
+    local_heads: &BTreeMap<String, String>,
+    remote_heads: &BTreeMap<String, String>,
+) -> Result<CaseInsensitiveBranchPlan, BackendError> {
+    let local_groups = casefold_branch_groups(local_heads);
+    let remote_groups = casefold_branch_groups(remote_heads);
+    ensure_same_commit_per_casefold(&local_groups)?;
+    ensure_same_commit_per_casefold(&remote_groups)?;
+
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    keys.extend(local_groups.keys().cloned());
+    keys.extend(remote_groups.keys().cloned());
+
+    let mut plan = CaseInsensitiveBranchPlan::default();
+    for key in keys {
+        let local_entries = local_groups.get(&key);
+        let remote_entries = remote_groups.get(&key);
+        let canonical = local_entries
+            .and_then(|entries| entries.first())
+            .or_else(|| remote_entries.and_then(|entries| entries.first()))
+            .map(|(name, _)| name.clone())
+            .ok_or_else(ref_error)?;
+        if let Some(entries) = local_entries {
+            for (name, _) in entries {
+                plan.local_aliases.insert(name.clone(), canonical.clone());
+            }
+        }
+        if let Some(entries) = remote_entries {
+            let (_, sha) = entries.first().ok_or_else(ref_error)?;
+            plan.remote_heads.insert(canonical.clone(), sha.clone());
+            let fetch_name = entries
+                .iter()
+                .find(|(name, _)| *name == canonical)
+                .map(|(name, _)| name)
+                .unwrap_or(&entries[0].0);
+            plan.remote_fetch
+                .push((fetch_name.clone(), canonical));
+        }
+    }
+    plan.remote_fetch.sort();
+    Ok(plan)
 }
 
 /// `_branch_rows`（desktop_backend.py:655-657）：按 `(casefold, name)` 排序。
@@ -383,4 +498,69 @@ mod tests {
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["Alpha", "beta", "zeta"]);
     }
+    #[test]
+    fn case_insensitive_plan_dedupes_same_sha_and_prefers_existing_local_name() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let local = BTreeMap::from([
+            ("Release".to_string(), a.clone()),
+            ("release".to_string(), a.clone()),
+        ]);
+        let remote = BTreeMap::from([
+            ("Release".to_string(), a.clone()),
+            ("release".to_string(), a.clone()),
+            ("main".to_string(), b.clone()),
+        ]);
+        let Ok(plan) = plan_case_insensitive_branches(&local, &remote) else {
+            panic!("case-insensitive plan");
+        };
+        assert_eq!(plan.local_aliases.get("Release"), Some(&"Release".to_string()));
+        assert_eq!(plan.local_aliases.get("release"), Some(&"Release".to_string()));
+        assert_eq!(plan.remote_heads.len(), 2);
+        assert_eq!(plan.remote_heads.get("Release"), Some(&a));
+        assert_eq!(plan.remote_heads.get("main"), Some(&b));
+        assert_eq!(
+            plan.remote_fetch,
+            vec![
+                ("Release".to_string(), "Release".to_string()),
+                ("main".to_string(), "main".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn case_insensitive_plan_keeps_local_casing_when_remote_case_differs() {
+        let a = "a".repeat(40);
+        let local = BTreeMap::from([("release".to_string(), a.clone())]);
+        let remote = BTreeMap::from([("Release".to_string(), a.clone())]);
+        let Ok(plan) = plan_case_insensitive_branches(&local, &remote) else {
+            panic!("case-insensitive plan");
+        };
+        assert_eq!(plan.local_aliases.get("release"), Some(&"release".to_string()));
+        assert_eq!(plan.remote_heads.get("release"), Some(&a));
+        assert_eq!(
+            plan.remote_fetch,
+            vec![("Release".to_string(), "release".to_string())]
+        );
+    }
+
+    #[test]
+    fn case_insensitive_plan_rejects_different_commits() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let local = BTreeMap::from([
+            ("Release".to_string(), a.clone()),
+            ("release".to_string(), b.clone()),
+        ]);
+        let error = plan_case_insensitive_branches(&local, &BTreeMap::new()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::GitRefCaseConflict);
+
+        let remote = BTreeMap::from([
+            ("Release".to_string(), a.clone()),
+            ("release".to_string(), b.clone()),
+        ]);
+        let error = plan_case_insensitive_branches(&BTreeMap::new(), &remote).unwrap_err();
+        assert_eq!(error.code, ErrorCode::GitRefCaseConflict);
+    }
+
 }

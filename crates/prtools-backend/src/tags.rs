@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use prtools_common::stage_timing::StageTimer;
 use prtools_gitops::refs::{
     branch_rows, direct, is_sha, parse_refs, REF_FORMAT, HEADS, TAGS, ZERO,
 };
@@ -80,8 +81,14 @@ impl DesktopBackend {
         }
         self.local_context(&(heads.clone(), tag_refs.clone()))?;
         let all_branches = branch_rows(&direct(&heads, HEADS));
+        let tag_timer = StageTimer::start("tag.tag_rows");
         let (all_tags, _targets, resolved) =
             prtools_gitops::tags::tag_rows(&self.repo_runner(), &tag_refs);
+        tag_timer.finish(
+            if resolved { "ok" } else { "partial" },
+            Some(all_tags.len() as u64),
+            None,
+        );
         let unchanged = match self.observe(Require::Both) {
             Ok(current) => {
                 current == (Some(heads.clone()), Some(tag_refs.clone()))

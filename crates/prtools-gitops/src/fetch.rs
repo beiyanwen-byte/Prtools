@@ -17,11 +17,13 @@ use prtools_proto::{BackendError, ErrorCode};
 
 pub use crate::git::ManualCredential;
 use crate::git::{
-    manual_credential_env, GitRunner, TIMEOUT_FETCH, TIMEOUT_LOCAL, TIMEOUT_UPDATE_REF,
+    manual_credential_env, GitRunner, TIMEOUT_FETCH, TIMEOUT_LOCAL, TIMEOUT_LS_REMOTE_HEADS,
+    TIMEOUT_UPDATE_REF,
 };
 use crate::refs::{
-    checkout_identity, direct, is_sha, ref_name_valid, refs, CheckoutIdentity, RefEntry, RefMap,
-    HEADS, TAGS, ZERO,
+    branch_names_case_insensitive, checkout_identity, direct, is_sha,
+    plan_case_insensitive_branches, ref_name_valid, refs, CaseInsensitiveBranchPlan,
+    CheckoutIdentity, RefEntry, RefMap, HEADS, TAGS, ZERO,
 };
 use crate::tags::{tag_rows, TagRow};
 use crate::{
@@ -461,6 +463,25 @@ fn shapes(rows: &RefMap) -> BTreeMap<String, (Option<String>, String)> {
         .collect()
 }
 
+/// 读取 `ls-remote --heads origin` 并校验为 `name -> SHA`。
+fn ls_remote_heads(
+    runner: &GitRunner,
+    credential: Option<&ManualCredential<'_>>,
+) -> Result<BTreeMap<String, String>, BackendError> {
+    let output = fetch_output(
+        runner,
+        &["ls-remote", "--heads", "origin"],
+        TIMEOUT_LS_REMOTE_HEADS,
+        credential,
+    )?;
+    let lines: Vec<&str> = if output.is_empty() {
+        Vec::new()
+    } else {
+        output.split('\n').collect()
+    };
+    crate::remote::read_origin_heads(&lines)
+}
+
 /// `_staged_sync`（desktop_backend.py:945-1065）。
 ///
 /// 将 `origin` 的 heads/tags fetch 到 `refs/aitools/sync/<nonce>/...` 私有
@@ -486,6 +507,19 @@ pub fn staged_sync(
             return Err(ref_error());
         }
     }
+    let branch_plan: Option<CaseInsensitiveBranchPlan> = if options.branches
+        && branch_names_case_insensitive(runner)?
+    {
+        let local_heads = direct(&before.0, HEADS);
+        let remote_heads = ls_remote_heads(runner, credential)?;
+        check_checkout(runner, repository_path, expected_checkout)?;
+        Some(plan_case_insensitive_branches(
+            &local_heads,
+            &remote_heads,
+        )?)
+    } else {
+        None
+    };
     let prune = if options.branches {
         branch_prune(runner)?
     } else {
@@ -521,7 +555,6 @@ pub fn staged_sync(
             if !reftable {
                 check_stage_path(&common, &nonce, true)?;
             }
-            fetch_started.set(true);
             let hooks_config = format!("core.hooksPath={}", hooks.path().display());
             let mut args_owned: Vec<String> = vec![
                 "-c".into(),
@@ -547,11 +580,30 @@ pub fn staged_sync(
                 "--refmap=".into(),
                 "origin".into(),
             ];
-            for (group, _, _) in &mappings {
-                args_owned.push(format!("+refs/{group}/*:{nonce}/{group}/*"));
+            let mut has_refspec = false;
+            for (group, dst, _) in &mappings {
+                if *dst == HEADS {
+                    if let Some(plan) = &branch_plan {
+                        for (remote_name, canonical) in &plan.remote_fetch {
+                            args_owned.push(format!(
+                                "+refs/heads/{remote_name}:{nonce}/heads/{canonical}"
+                            ));
+                            has_refspec = true;
+                        }
+                    } else {
+                        args_owned.push(format!("+refs/{group}/*:{nonce}/{group}/*"));
+                        has_refspec = true;
+                    }
+                } else {
+                    args_owned.push(format!("+refs/{group}/*:{nonce}/{group}/*"));
+                    has_refspec = true;
+                }
             }
             let args_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-            fetch_output(runner, &args_refs, TIMEOUT_FETCH, credential)?;
+            if has_refspec {
+                fetch_started.set(true);
+                fetch_output(runner, &args_refs, TIMEOUT_FETCH, credential)?;
+            }
             check_checkout(runner, repository_path, expected_checkout)?;
             check_owned_stage(runner, &common, &nonce, &mappings, reftable)?;
             let staged_vec = refs(runner, &[nonce.as_str()])?;
@@ -572,6 +624,29 @@ pub fn staged_sync(
                     expected.0.clone()
                 } else {
                     expected.1.clone()
+                };
+                let rows = if dst_index == 0 {
+                    if let Some(plan) = &branch_plan {
+                        let prefix = format!("{HEADS}/");
+                        rows.into_iter()
+                            .filter(|(ref_name, entry)| {
+                                if !entry.symref.is_empty() {
+                                    return true;
+                                }
+                                let Some(rest) = ref_name.strip_prefix(&prefix) else {
+                                    return true;
+                                };
+                                let Some(canonical) = plan.local_aliases.get(rest) else {
+                                    return true;
+                                };
+                                rest == canonical
+                            })
+                            .collect()
+                    } else {
+                        rows
+                    }
+                } else {
+                    rows
                 };
                 let src = format!("{nonce}/{group}/");
                 let mut incoming: RefMap = RefMap::new();

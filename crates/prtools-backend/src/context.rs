@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
+use prtools_common::stage_timing::StageTimer;
 use prtools_gitops::refs::{direct, parse_refs, REF_FORMAT, HEADS};
 use prtools_proto::{BackendError, ErrorCode};
 use serde_json::{json, Value};
@@ -23,6 +24,18 @@ impl DesktopBackend {
     ///
     /// 返回（按纪元降序的稳定排序、最多 100 条, 是否截断）。
     pub(crate) fn commit_log(
+        &self,
+        reference: &str,
+        exclude_ref: Option<&str>,
+    ) -> Result<(Vec<Value>, bool), BackendError> {
+        let timer = StageTimer::start("repo.commit_log");
+        let result = self.commit_log_inner(reference, exclude_ref);
+        let count = result.as_ref().ok().map(|(rows, _)| rows.len() as u64);
+        timer.finish_result(&result, |_| "failed", count, None);
+        result
+    }
+
+    fn commit_log_inner(
         &self,
         reference: &str,
         exclude_ref: Option<&str>,
@@ -86,6 +99,21 @@ impl DesktopBackend {
 
     /// `_object_evidence`（desktop_backend.py:1208-1240）。
     pub(crate) fn object_evidence(&self) -> ObjectEvidence {
+        let timer = StageTimer::start("fs.object_evidence");
+        let evidence = self.object_evidence_inner();
+        let count = evidence
+            .payload
+            .as_ref()
+            .map(|(entries, shallow)| (entries.len() + shallow.len()) as u64);
+        timer.finish(
+            if evidence.payload.is_some() { "ok" } else { "unsupported" },
+            count,
+            None,
+        );
+        evidence
+    }
+
+    fn object_evidence_inner(&self) -> ObjectEvidence {
         let unsupported = || ObjectEvidence {
             payload: None,
             shallow: false,
@@ -183,6 +211,16 @@ impl DesktopBackend {
         &mut self,
         refs: &(prtools_gitops::refs::RefMap, prtools_gitops::refs::RefMap),
     ) -> Result<(Option<EvidencePayload>, bool), BackendError> {
+        let timer = StageTimer::start("repo.local_context");
+        let result = self.local_context_inner(refs);
+        timer.finish_result(&result, |_| "failed", None, None);
+        result
+    }
+
+    fn local_context_inner(
+        &mut self,
+        refs: &(prtools_gitops::refs::RefMap, prtools_gitops::refs::RefMap),
+    ) -> Result<(Option<EvidencePayload>, bool), BackendError> {
         let evidence = self.object_evidence();
         let context = LocalContext {
             refs: refs.clone(),
@@ -216,6 +254,18 @@ impl DesktopBackend {
 
     /// `_verify_graph`（desktop_backend.py:1424-1442）。
     pub(crate) fn verify_graph(&mut self, retry: bool) -> Result<bool, BackendError> {
+        let timer = StageTimer::start("repo.verify_graph");
+        let result = self.verify_graph_inner(retry);
+        let outcome = match &result {
+            Ok(true) => "ok",
+            Ok(false) => "unverified",
+            Err(_) => "failed",
+        };
+        timer.finish(outcome, None, None);
+        result
+    }
+
+    fn verify_graph_inner(&mut self, retry: bool) -> Result<bool, BackendError> {
         if self.graph_verified == Some(true)
             || (self.graph_verified == Some(false) && !(retry && self.graph_retryable))
         {
@@ -259,6 +309,26 @@ impl DesktopBackend {
     /// 返回 `(status, related, observed)`；内部命令失败按 Python 的
     /// `except DesktopBackendError: pass` 吞掉（失败不证明否定结论）。
     pub(crate) fn lookup_associations(
+        &mut self,
+        sha: &str,
+        refs: &(prtools_gitops::refs::RefMap, prtools_gitops::refs::RefMap),
+        evidence: &Option<EvidencePayload>,
+        shallow: bool,
+    ) -> (String, Vec<String>, bool) {
+        let timer = StageTimer::start("repo.lookup_associations");
+        let result = self.lookup_associations_inner(sha, refs, evidence, shallow);
+        timer.finish(
+            match result.2 {
+                true => "ok",
+                false => "unavailable",
+            },
+            Some(result.1.len() as u64),
+            None,
+        );
+        result
+    }
+
+    fn lookup_associations_inner(
         &mut self,
         sha: &str,
         refs: &(prtools_gitops::refs::RefMap, prtools_gitops::refs::RefMap),

@@ -23,6 +23,7 @@
 use std::io::{BufRead, Write};
 
 use prtools_backend::{AssocScope, DesktopBackend};
+use prtools_common::stage_timing::{start_collection, take_collection, StageMeasurement};
 use prtools_proto::{
     encode_line, BackendError, Envelope, ErrorCode, MAX_REQUEST_CHARS,
 };
@@ -260,6 +261,15 @@ pub fn dispatch_value(
 /// `line` 为含结尾换行的原始请求行。返回 `None` 表示应终止（EOF/管道断裂由
 /// [`run_stdio`] 处理；此函数只对单行负责）。
 pub fn process_line(backend: &mut DesktopBackend, line: &[u8]) -> Result<Envelope, BackendError> {
+    process_line_timed(backend, line).map(|(envelope, _)| envelope)
+}
+
+/// 同 [`process_line`]，并返回请求期间的脱敏子阶段耗时（仅当请求携带内部
+/// `_timings: true` 时收集；该内部字段在分发前移除）。
+pub fn process_line_timed(
+    backend: &mut DesktopBackend,
+    line: &[u8],
+) -> Result<(Envelope, Vec<StageMeasurement>), BackendError> {
     // 尺寸门槛（Python `len(line) > MAX_REQUEST_CHARS`，含结尾换行）。
     let char_count = String::from_utf8_lossy(line).chars().count();
     if char_count > MAX_REQUEST_CHARS {
@@ -270,16 +280,72 @@ pub fn process_line(backend: &mut DesktopBackend, line: &[u8]) -> Result<Envelop
         .map_err(|_| invalid_request())?
         .trim_end_matches(['\n', '\r']);
     // JSON 解析（desktop_worker.py:118 的 ValueError → invalid_request）。
-    let request: Value = serde_json::from_str(text).map_err(|_| invalid_request())?;
+    let mut request: Value = serde_json::from_str(text).map_err(|_| invalid_request())?;
+    let env_timed = std::env::var("PRTOOLS_STAGE_TIMINGS").is_ok_and(|value| value == "1");
+    let requested_timed = request
+        .as_object_mut()
+        .map(|object| matches!(object.remove("_timings"), Some(Value::Bool(true))))
+        .unwrap_or(false);
+    let timed = env_timed || requested_timed;
+    if timed {
+        start_collection();
+    }
     // 分发（panic → internal_error，受控差异 3）。
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch_value(backend, &request)
     }));
-    match result {
-        Ok(Ok(data)) => Ok(Envelope::ok(data)),
-        Ok(Err(error)) => Ok(Envelope::from_backend_error(&error)),
-        Err(_) => Ok(Envelope::from_backend_error(&internal_error())),
+    let timings = if timed { take_collection() } else { Vec::new() };
+    let envelope = match result {
+        Ok(Ok(data)) => Envelope::ok(data),
+        Ok(Err(error)) => Envelope::from_backend_error(&error),
+        Err(_) => Envelope::from_backend_error(&internal_error()),
+    };
+    Ok((envelope, timings))
+}
+
+/// 编码响应行；有子阶段耗时时在 envelope 顶层附加内部 `_timings` 数组
+/// （仅固定阶段/结果码与数值）。超出响应上限时回退为不带耗时的响应。
+fn encode_timed_response(
+    envelope: &Envelope,
+    timings: &[StageMeasurement],
+) -> Result<String, BackendError> {
+    if timings.is_empty() {
+        return encode_response(envelope);
     }
+    if let Ok(mut value) = serde_json::to_value(envelope) {
+        if let Some(object) = value.as_object_mut() {
+            let items: Vec<Value> = timings
+                .iter()
+                .map(|measurement| {
+                    let mut item = serde_json::Map::new();
+                    item.insert(
+                        "stage".to_string(),
+                        Value::String(measurement.stage.to_string()),
+                    );
+                    item.insert(
+                        "outcome".to_string(),
+                        Value::String(measurement.outcome.to_string()),
+                    );
+                    item.insert(
+                        "duration_ms".to_string(),
+                        Value::from(measurement.duration_ms),
+                    );
+                    if let Some(cache_hit) = measurement.cache_hit {
+                        item.insert("cache_hit".to_string(), Value::Bool(cache_hit));
+                    }
+                    if let Some(count) = measurement.count {
+                        item.insert("count".to_string(), Value::from(count));
+                    }
+                    Value::Object(item)
+                })
+                .collect();
+            object.insert("_timings".to_string(), Value::Array(items));
+            if let Ok(line) = encode_line(&value) {
+                return Ok(line);
+            }
+        }
+    }
+    encode_response(envelope)
 }
 
 /// 编码一个 envelope 为响应行（超尺寸 → `response_too_large` 兜底）。
@@ -309,13 +375,13 @@ pub fn run_stdio() {
                 return;
             }
         }
-        let envelope = match process_line(&mut backend, &line) {
-            Ok(envelope) => envelope,
-            // process_line 只在编码前返回 Err 的情况不存在（错误已入 envelope）；
+        let (envelope, timings) = match process_line_timed(&mut backend, &line) {
+            Ok(pair) => pair,
+            // process_line_timed 只在编码前返回 Err 的情况不存在（错误已入 envelope）；
             // 此处兜底。
-            Err(error) => Envelope::from_backend_error(&error),
+            Err(error) => (Envelope::from_backend_error(&error), Vec::new()),
         };
-        let encoded = match encode_response(&envelope) {
+        let encoded = match encode_timed_response(&envelope, &timings) {
             Ok(encoded) => encoded,
             Err(error) => match encode_line(&Envelope::from_backend_error(&error)) {
                 Ok(line) => line,
@@ -481,4 +547,71 @@ mod tests {
             other => panic!("expected ok envelope, got {other:?}"),
         }
     }
+    #[test]
+    fn timed_request_returns_fixed_stage_measurements_without_reserved_key() {
+        let mut backend = backend();
+        let line = b"{\"action\":\"load_branches\",\"_timings\":true}\n";
+        let Ok((envelope, timings)) = process_line_timed(&mut backend, line) else {
+            panic!("timed request should succeed");
+        };
+        assert!(envelope_message(&envelope).is_some());
+        assert!(
+            timings.iter().any(|item| item.stage == "repo.observe"),
+            "timings = {timings:?}"
+        );
+        assert!(timings.iter().any(|item| item.stage == "repo.check_checkout"));
+    }
+
+    fn envelope_message(envelope: &Envelope) -> Option<&str> {
+        match envelope {
+            Envelope::Error(error) => error.error.message.as_deref(),
+            Envelope::Ok(_) => None,
+        }
+    }
+
+    #[test]
+    fn timed_response_encoding_is_fixed_and_sanitized() {
+        let envelope = Envelope::error(
+            ErrorCode::GithubAuthRequired,
+            "Connect a local GitHub repository first.",
+        );
+        let timings = vec![StageMeasurement {
+            stage: "repo.observe",
+            outcome: "ok",
+            cache_hit: Some(false),
+            duration_ms: 7,
+            count: Some(3),
+        }];
+        let Ok(line) = encode_timed_response(&envelope, &timings) else {
+            panic!("timed response encoding should succeed");
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(line.trim_end()) else {
+            panic!("timed response should be JSON");
+        };
+        assert_eq!(parsed["ok"], json!(false));
+        assert_eq!(parsed["_timings"][0]["stage"], json!("repo.observe"));
+        assert_eq!(parsed["_timings"][0]["outcome"], json!("ok"));
+        assert_eq!(parsed["_timings"][0]["duration_ms"], json!(7));
+        assert_eq!(parsed["_timings"][0]["cache_hit"], json!(false));
+        assert_eq!(parsed["_timings"][0]["count"], json!(3));
+        assert!(!line.contains("/home"));
+        assert!(!line.contains("github.com"));
+        assert!(!line.contains("synthetic"));
+    }
+
+    #[test]
+    fn internal_timings_flag_does_not_break_scoped_request_validation() {
+        let mut backend = backend();
+        let line = b"{\"action\":\"tag_branch_associations\",\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"snapshot\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"_timings\":true}\n";
+        let Ok(envelope) = process_line(&mut backend, line) else {
+            panic!("scoped request should return an envelope");
+        };
+        match envelope {
+            Envelope::Error(error) => {
+                assert_ne!(error.error.code, ErrorCode::InvalidRequest);
+            }
+            other => panic!("expected unauthenticated error, got {other:?}"),
+        }
+    }
+
 }

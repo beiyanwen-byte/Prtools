@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use prtools_common::stage_timing::StageTimer;
 use prtools_proto::ErrorCode;
 
 /// 固定的、可安全展示的凭据存储错误（不携带 stash/Token/stderr 原文）。
@@ -136,8 +137,18 @@ pub fn credential_read<S: CredentialStore + ?Sized>(
     store: &S,
     repository: &str,
 ) -> Result<Option<String>, CredentialStorageError> {
-    validate_repository_target(repository)?;
-    store.read(repository)
+    let timer = StageTimer::start("cred.store.read");
+    let result = (|| {
+        validate_repository_target(repository)?;
+        store.read(repository)
+    })();
+    timer.finish_result(
+        &result,
+        |_| "failed",
+        result.as_ref().ok().map(|value| value.is_some() as u64),
+        None,
+    );
+    result
 }
 
 /// 保存凭据：先校验仓库身份与 Token，保证非法输入零存储访问。
@@ -146,9 +157,14 @@ pub fn credential_save<S: CredentialStore + ?Sized>(
     repository: &str,
     token: &str,
 ) -> Result<(), CredentialStorageError> {
-    validate_repository_target(repository)?;
-    validate_token(token)?;
-    store.save(repository, token)
+    let timer = StageTimer::start("cred.store.write");
+    let result = (|| {
+        validate_repository_target(repository)?;
+        validate_token(token)?;
+        store.save(repository, token)
+    })();
+    timer.finish_result(&result, |_| "failed", None, None);
+    result
 }
 
 /// 删除凭据：先校验仓库身份。
@@ -156,8 +172,13 @@ pub fn credential_delete<S: CredentialStore + ?Sized>(
     store: &S,
     repository: &str,
 ) -> Result<(), CredentialStorageError> {
-    validate_repository_target(repository)?;
-    store.delete(repository)
+    let timer = StageTimer::start("cred.store.delete");
+    let result = (|| {
+        validate_repository_target(repository)?;
+        store.delete(repository)
+    })();
+    timer.finish_result(&result, |_| "failed", None, None);
+    result
 }
 
 /// 测试/降级用内存后端（不落盘；仅显式注入时使用，绝不替代平台存储）。
